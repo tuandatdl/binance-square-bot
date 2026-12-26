@@ -1,0 +1,17 @@
+# Secrets & credentials
+.env
+.env.*
+*.key
+*openapi-key*
+secrets/
+
+# Logs & transient market data
+logs/*.log
+logs/latest_market_data.json
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Node dependencies
+node_modules/

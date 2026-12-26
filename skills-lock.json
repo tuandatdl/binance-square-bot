@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "square-post": {
+      "commit": "3e13cce63e11233006ebc6f2bbaa3a24fb5a62e3",
+      "computedHash": "3c06fc4a83595d915dfab8df8d172027243f1992006e93fc35c6cdb81a04dacb",
+      "skillPath": "skills/binance/square-post/SKILL.md",
+      "source": "binance/binance-skills-hub",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

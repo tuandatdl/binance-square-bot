@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Fetch public Spot (Binance Vision) & Perpetual Futures (Hyperliquid) market data
+and save structured output to logs/latest_market_data.json.
+
+Uses only Python 3 standard library modules. Exits with code 1 on any HTTP/network error
+without fabricating placeholder data.
+"""
+
+import datetime
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+SPOT_24HR_URL = "https://data-api.binance.vision/api/v3/ticker/24hr"
+HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info"
+
+SPOT_SOURCE_LABEL = "Binance Spot Public Data (data-api.binance.vision)"
+FUTURES_SOURCE_LABEL = "Hyperliquid Perpetuals (api.hyperliquid.xyz, 1h funding)"
+
+HTTP_TIMEOUT_SECONDS = 15
+USER_AGENT = "binance-square-bot/1.0 (+https://github.com/tuandatdl/binance-square-bot)"
+
+MAIN_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"]
+EXCLUDED_STABLECOINS = {
+    "USDCUSDT",
+    "FDUSDUSDT",
+    "TUSDUSDT",
+    "USDPUSDT",
+    "USDEUSDT",
+    "EURUSDT",
+    "BFUSDUSDT",
+}
+SPOT_MIN_QUOTE_VOLUME = 50_000_000.0
+
+
+def request_json(url: str, payload=None):
+    """Perform an HTTP GET or JSON POST request and return parsed JSON, exiting on failure."""
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json",
+    }
+    data_bytes = None
+    method = "GET"
+    if payload is not None:
+        data_bytes = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        method = "POST"
+
+    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+            status = getattr(resp, "status", resp.getcode())
+            if status != 200:
+                print(
+                    f"[ERROR] Unexpected HTTP status {status} from {url}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            raw = resp.read().decode("utf-8")
+            return json.loads(raw)
+    except urllib.error.HTTPError as exc:
+        body_preview = ""
+        try:
+            body_preview = exc.read().decode("utf-8", errors="replace").strip()[:300]
+        except Exception:
+            pass
+        print(
+            f"[ERROR] HTTP Error {exc.code} ({exc.reason}) while requesting URL: {url}",
+            file=sys.stderr,
+        )
+        if body_preview:
+            print(f"[ERROR] Response body: {body_preview}", file=sys.stderr)
+        sys.exit(1)
+    except urllib.error.URLError as exc:
+        print(
+            f"[ERROR] Network/URL Error while requesting URL: {url} -> {exc.reason}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    except TimeoutError as exc:
+        print(
+            f"[ERROR] Request timed out ({HTTP_TIMEOUT_SECONDS}s) for URL: {url} -> {exc}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        print(
+            f"[ERROR] Failed to decode JSON response from URL: {url} -> {exc}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    except OSError as exc:
+        print(
+            f"[ERROR] OS/Socket error while requesting URL: {url} -> {exc}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
+def to_float(value, default=None):
+    """Safely convert a numeric string to float."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def format_signed_percent(value: float, decimals: int = 5, suffix: str = "%") -> str:
+    """Format a percentage with an explicit + or - sign."""
+    sign = "+" if value > 0 else ""
+    return f"{sign}{value:.{decimals}f}{suffix}"
+
+
+def parse_hyperliquid_perps(hl_payload) -> dict:
+    """Parse Hyperliquid metaAndAssetCtxs payload into asset -> metrics dictionary."""
+    if (
+        not isinstance(hl_payload, list)
+        or len(hl_payload) < 2
+        or not isinstance(hl_payload[0], dict)
+        or not isinstance(hl_payload[0].get("universe"), list)
+        or not isinstance(hl_payload[1], list)
+    ):
+        print(
+            "[ERROR] Unexpected Hyperliquid metaAndAssetCtxs payload structure.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    universe = hl_payload[0]["universe"]
+    asset_ctxs = hl_payload[1]
+    if len(universe) != len(asset_ctxs):
+        print(
+            f"[ERROR] Hyperliquid universe/ctx length mismatch: {len(universe)} vs {len(asset_ctxs)}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    perps = {}
+    for meta, ctx in zip(universe, asset_ctxs):
+        if not isinstance(meta, dict) or not isinstance(ctx, dict):
+            continue
+        if meta.get("isDelisted"):
+            continue
+        asset = meta.get("name", "")
+        if not asset:
+            continue
+
+        funding_raw = to_float(ctx.get("funding"))
+        mark_px = to_float(ctx.get("markPx"))
+        oi_base = to_float(ctx.get("openInterest"))
+        day_ntl_vlm = to_float(ctx.get("dayNtlVlm"))
+        if funding_raw is None or mark_px is None:
+            continue
+
+        funding_1h_pct = round(funding_raw * 100.0, 6)
+        funding_8h_equiv_pct = round(funding_raw * 8.0 * 100.0, 6)
+        oi_usd = round(oi_base * mark_px, 2) if oi_base is not None else None
+        direction = (
+            "positive"
+            if funding_1h_pct > 0
+            else ("negative" if funding_1h_pct < 0 else "neutral")
+        )
+
+        perps[asset] = {
+            "asset": asset,
+            "symbol": f"{asset}-PERP",
+            "markPrice": mark_px,
+            "lastFundingRatePercent": funding_1h_pct,
+            "lastFundingRateFormatted": format_signed_percent(funding_1h_pct, 5, "%/1h"),
+            "fundingInterval": "1h",
+            "fundingRate8hEquivPercent": funding_8h_equiv_pct,
+            "fundingRate8hEquivFormatted": format_signed_percent(
+                funding_8h_equiv_pct, 4, "%/8h-eq"
+            ),
+            "direction": direction,
+            "quoteVolume": round(day_ntl_vlm, 2) if day_ntl_vlm is not None else 0.0,
+            "openInterestUsd": oi_usd,
+        }
+
+    return perps
+
+
+def build_market_snapshot(spot_24hr, hl_payload) -> dict:
+    """Build the unified market snapshot from Binance Spot and Hyperliquid Perps."""
+    if not isinstance(spot_24hr, list):
+        print(
+            "[ERROR] Unexpected Binance Spot 24h payload format (expected JSON list).",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    spot_map = {
+        item.get("symbol"): item
+        for item in spot_24hr
+        if isinstance(item, dict) and item.get("symbol")
+    }
+    hl_perps = parse_hyperliquid_perps(hl_payload)
+
+    # 1. Fixed 4 major pairs
+    major_pairs = []
+    for symbol in MAIN_SYMBOLS:
+        spot = spot_map.get(symbol)
+        if not spot:
+            print(
+                f"[ERROR] Missing required major symbol {symbol} in Binance Spot 24h response.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        base_asset = symbol[:-4] if symbol.endswith("USDT") else symbol
+        perp = hl_perps.get(base_asset)
+
+        price = to_float(spot.get("lastPrice"))
+        pct_change = to_float(spot.get("priceChangePercent"))
+        quote_vol = to_float(spot.get("quoteVolume"))
+
+        major_pairs.append(
+            {
+                "symbol": symbol,
+                "price": price,
+                "priceChangePercent": pct_change,
+                "quoteVolume": round(quote_vol, 2) if quote_vol is not None else None,
+                "lastFundingRatePercent": (
+                    perp["lastFundingRatePercent"] if perp else None
+                ),
+                "lastFundingRateFormatted": (
+                    perp["lastFundingRateFormatted"] if perp else None
+                ),
+                "fundingInterval": perp["fundingInterval"] if perp else None,
+                "fundingRate8hEquivPercent": (
+                    perp["fundingRate8hEquivPercent"] if perp else None
+                ),
+                "openInterestUsd": perp["openInterestUsd"] if perp else None,
+                "futuresQuoteVolume": perp["quoteVolume"] if perp else None,
+            }
+        )
+
+    # 2. Top 5 Spot USDT movers (quoteVolume > 50M USD, excluding stablecoins)
+    spot_candidates = []
+    for item in spot_24hr:
+        if not isinstance(item, dict):
+            continue
+        symbol = item.get("symbol", "")
+        if not symbol.endswith("USDT") or symbol in EXCLUDED_STABLECOINS:
+            continue
+        quote_vol = to_float(item.get("quoteVolume"))
+        pct_change = to_float(item.get("priceChangePercent"))
+        price = to_float(item.get("lastPrice"))
+        if quote_vol is None or pct_change is None or price is None:
+            continue
+        if quote_vol <= SPOT_MIN_QUOTE_VOLUME:
+            continue
+        spot_candidates.append(
+            {
+                "symbol": symbol,
+                "price": price,
+                "priceChangePercent": pct_change,
+                "quoteVolume": round(quote_vol, 2),
+            }
+        )
+
+    spot_candidates.sort(key=lambda x: abs(x["priceChangePercent"]), reverse=True)
+    top_spot_movers = spot_candidates[:5]
+
+    # 3. Top 5 Futures pairs with highest abs(lastFundingRate)
+    funding_candidates = [
+        item for item in hl_perps.values() if item["quoteVolume"] > 0
+    ]
+    funding_candidates.sort(
+        key=lambda x: abs(x["lastFundingRatePercent"]), reverse=True
+    )
+    top_futures_funding = funding_candidates[:5]
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    vn_tz = datetime.timezone(datetime.timedelta(hours=7))
+    now_vn = now_utc.astimezone(vn_tz)
+
+    return {
+        "timestamp_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "timestamp_vn": now_vn.strftime("%Y-%m-%dT%H:%M:%S+07:00"),
+        "spot_source": SPOT_SOURCE_LABEL,
+        "futures_source": FUTURES_SOURCE_LABEL,
+        "major_pairs": major_pairs,
+        "top_spot_movers": top_spot_movers,
+        "top_futures_funding": top_futures_funding,
+    }
+
+
+def main() -> None:
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    logs_dir = os.path.join(repo_root, "logs")
+    output_path = os.path.join(logs_dir, "latest_market_data.json")
+
+    print(f"Fetching Spot 24h data from {SPOT_24HR_URL} ...")
+    spot_24hr = request_json(SPOT_24HR_URL)
+
+    print(f"Fetching Perpetual Futures data from {HYPERLIQUID_INFO_URL} ...")
+    hl_payload = request_json(
+        HYPERLIQUID_INFO_URL, payload={"type": "metaAndAssetCtxs"}
+    )
+
+    snapshot = build_market_snapshot(spot_24hr, hl_payload)
+
+    os.makedirs(logs_dir, exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as fh:
+        json.dump(snapshot, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+
+    print(f"[SUCCESS] Market data saved to {output_path}")
+    print(
+        f"Sources -> Spot: {snapshot['spot_source']} | Futures: {snapshot['futures_source']}"
+    )
+    print(
+        f"Timestamp UTC: {snapshot['timestamp_utc']} | Timestamp VN: {snapshot['timestamp_vn']}"
+    )
+    print(
+        f"Summary: {len(snapshot['major_pairs'])} major pairs, "
+        f"{len(snapshot['top_spot_movers'])} top spot movers, "
+        f"{len(snapshot['top_futures_funding'])} top futures funding pairs."
+    )
+
+
+if __name__ == "__main__":
+    main()
