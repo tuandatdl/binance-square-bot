@@ -8,3 +8,8 @@ Key Binance Spot and market perp funding levels ahead of the US open:
 Does $BTC reclaim 50K USDT during US hours, or will $SOL test below 60 USDT first?
 
 Data only, not financial advice.
+
+---
+Published-At-UTC: 2026-12-26T14:12:52Z
+Post-ID: 403059169880634
+Post-URL: https://app.binance.com/uni-qr/cpos/403059169880634?r=EX4D3A92&l=vi
