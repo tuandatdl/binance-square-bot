@@ -408,9 +408,9 @@ def generate_daily_close_chart(data: dict, output_path: str) -> None:
     ax.text(
         right_x + 0.022,
         right_y + right_h - 0.042,
-        "TOP SPOT MOVERS (>$50M VOL)",
+        "TOP SPOT MOVERS (>$10M ALTCOIN VOL)",
         color=ACCENT_GOLD,
-        fontsize=11,
+        fontsize=10.2,
         fontweight="bold",
         va="center",
         ha="left",
@@ -519,7 +519,7 @@ def generate_daily_close_chart(data: dict, output_path: str) -> None:
             ax.text(
                 right_x + right_w / 2,
                 right_y + 0.042,
-                f"Showing {len(movers)} USDT pairs above $50M 24h Spot volume",
+                f"Showing {len(movers)} altcoin USDT pairs above $10M 24h Spot vol",
                 color=TEXT_SECONDARY,
                 fontsize=9,
                 style="italic",
@@ -531,7 +531,7 @@ def generate_daily_close_chart(data: dict, output_path: str) -> None:
         ax.text(
             right_x + right_w / 2,
             right_y + right_h / 2,
-            "No spot pairs > $50M 24h volume",
+            "No altcoin spot pairs > $10M 24h volume",
             color=TEXT_SECONDARY,
             fontsize=11,
             va="center",

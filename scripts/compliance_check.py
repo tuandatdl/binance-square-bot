@@ -19,8 +19,8 @@ MIN_CHARS = 250
 MAX_CHARS = 1800
 PLATFORM_MAX_CHARS = 2100
 
-MIN_CASHTAGS = 1
-MAX_CASHTAGS = 3
+REQUIRED_CASHTAGS = 3
+MAJOR_CASHTAGS = {"$BTC", "$ETH", "$SOL", "$BNB"}
 # Match alphabetic crypto cashtags only (e.g. $BTC, $SOL), avoiding dollar amounts like $49.3K, $49,350, $60, or $728M
 CASHTAG_REGEX = re.compile(r"(?<![A-Za-z0-9])\$[A-Z]{2,10}\b")
 
@@ -143,18 +143,32 @@ def main() -> None:
         print(f"[FAIL] {msg}")
         failures.append(msg)
 
-    # 2. Unique $cashtag check
+    # 2. Unique $cashtag check (exact count = 3 + at least 1 altcoin)
     cashtags = extract_cashtags(content)
     sorted_tags = sorted(cashtags)
-    if MIN_CASHTAGS <= len(cashtags) <= MAX_CASHTAGS:
+    if len(cashtags) == REQUIRED_CASHTAGS:
         print(
             f"[PASS] Unique $cashtags ({len(cashtags)}): {', '.join(sorted_tags)} "
-            f"(allowed: {MIN_CASHTAGS}-{MAX_CASHTAGS})"
+            f"(required: exactly {REQUIRED_CASHTAGS})"
         )
     else:
         msg = (
             f"Invalid unique $cashtag count: {len(cashtags)} ({', '.join(sorted_tags) or 'none'}) "
-            f"— must be between {MIN_CASHTAGS} and {MAX_CASHTAGS}"
+            f"— must have exactly {REQUIRED_CASHTAGS} unique $cashtags"
+        )
+        print(f"[FAIL] {msg}")
+        failures.append(msg)
+
+    altcoin_tags = sorted(cashtags - MAJOR_CASHTAGS)
+    if altcoin_tags:
+        print(
+            f"[PASS] Altcoin $cashtags ({len(altcoin_tags)}): {', '.join(altcoin_tags)} "
+            f"(required: at least 1 outside {', '.join(sorted(MAJOR_CASHTAGS))})"
+        )
+    else:
+        msg = (
+            f"Missing altcoin $cashtag: found only major pair(s) ({', '.join(sorted_tags) or 'none'}) "
+            f"— at least 1 altcoin outside {', '.join(sorted(MAJOR_CASHTAGS))} is required"
         )
         print(f"[FAIL] {msg}")
         failures.append(msg)

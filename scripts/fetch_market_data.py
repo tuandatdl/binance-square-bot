@@ -36,7 +36,7 @@ EXCLUDED_STABLECOINS = {
     "EURUSDT",
     "BFUSDUSDT",
 }
-SPOT_MIN_QUOTE_VOLUME = 50_000_000.0
+SPOT_MIN_QUOTE_VOLUME = 10_000_000.0
 
 
 def is_retryable_http_status(status: int) -> bool:
@@ -279,13 +279,18 @@ def build_market_snapshot(spot_24hr, hl_payload) -> dict:
             }
         )
 
-    # 2. Top 5 Spot USDT movers (quoteVolume > 50M USD, excluding stablecoins)
+    # 2. Top 5 Spot USDT altcoin movers (quoteVolume > 10M USD, excluding stablecoins & major pairs)
+    main_symbols_set = set(MAIN_SYMBOLS)
     spot_candidates = []
     for item in spot_24hr:
         if not isinstance(item, dict):
             continue
         symbol = item.get("symbol", "")
-        if not symbol.endswith("USDT") or symbol in EXCLUDED_STABLECOINS:
+        if (
+            not symbol.endswith("USDT")
+            or symbol in EXCLUDED_STABLECOINS
+            or symbol in main_symbols_set
+        ):
             continue
         quote_vol = to_float(item.get("quoteVolume"))
         pct_change = to_float(item.get("priceChangePercent"))

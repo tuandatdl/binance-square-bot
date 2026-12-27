@@ -31,16 +31,18 @@ Mọi agent, trợ lý AI và tác vụ tự động hoá hoạt động trong r
   - **TUYỆT ĐỐI KHÔNG** dùng nhãn chuyên mục kèm dấu hai chấm ở đầu bài (cấm `Daily Close Recap:`, `US Session Watchlist:`, `Futures Pulse:` hay các nhãn khuôn mẫu tương tự).
   - **TUYỆT ĐỐI KHÔNG** mở thân bài bằng các câu dẫn rập khuôn kiểu `Key Binance Spot...`, `Here are the key levels...`, `Here is a breakdown...`.
   - **Làm tròn số tự nhiên theo cách trader viết**: ưu tiên `$49.3K` hoặc `$49,350` (thay vì `49,348.22 USDT`), `$728M` (thay vì `728.1M USDT Binance Spot volume`), `$60` hoặc `$59.9` (thay vì `59.93 USDT`). **Không lặp lại cụm `Binance Spot` hay `market perp funding` quá 1 lần trong toàn bài.**
-  - **Tập trung 1 câu chuyện / góc nhìn sắc nhất từ dữ liệu**: chỉ nhắc 2–3 coin thực sự liên quan thay vì điểm danh đều cả 5 coin. Nêu rõ ý nghĩa của con số (ví dụ: funding âm sâu khi giá ở vùng hỗ trợ cho thấy phe short đang đông dần) với giọng điệu trung lập, tuyệt đối không kêu gọi mua/bán.
+  - **Công thức phân phối bắt buộc (`1 Major + 2 Altcoin đang nóng` — luôn đủ đúng 3 `$cashtag`)**:
+    - Mọi bài nháp ở cả 3 khung giờ **BẮT BUỘC** có **đúng 3 `$cashtag` duy nhất** (trong đó ít nhất 1 thẻ là altcoin ngoài `$BTC/$ETH/$SOL/$BNB`, chuẩn nhất là đúng tỷ lệ **1 Major + 2 Altcoin**) để vừa giữ độ phủ tìm kiếm vừa tránh trôi feed vì chỉ nhắc toàn coin lớn.
+    - Tập trung 1 câu chuyện / góc nhìn sắc nhất từ dữ liệu — chỉ đi sâu đúng 3 đồng coin này (1 Major làm nền bối cảnh + 2 Altcoin đang có sóng/funding lệch mạnh), không điểm danh dàn trải 5 coin. Nêu rõ ý nghĩa của con số (ví dụ: funding âm sâu khi giá ở vùng hỗ trợ cho thấy phe short đang đông dần) với giọng điệu trung lập, tuyệt đối không kêu gọi mua/bán.
   - **Độ dài linh hoạt 350–750 ký tự** để đọc lướt cực nhanh trên điện thoại.
   - **Câu kết mở tương tác tự nhiên (bắt buộc)**: kết bài bằng **1 dòng cuối gợi mở ý kiến ngắn gọn** như trader thật trao đổi với cộng đồng (ví dụ hỏi góc nhìn thực chiến về thanh khoản, vị thế hay phản ứng giá), **KHÔNG** lặp lại mẫu câu hỏi nhị phân máy móc kiểu `A or B first?` và **KHÔNG** dán cứng dòng `Data only, not financial advice.` ở mọi bài — có thể thêm gọn `NFA.` / `DYOR.` khi phù hợp.
 - **Minh bạch nguồn dữ liệu nhưng không quảng bá sàn đối thủ**:
   - Số liệu giá và khối lượng lấy từ `spot_source` có thể ghi gọn là **Binance Spot** (tối đa 1 lần trong bài, không lặp lại máy móc ở mỗi dòng).
   - Số liệu Funding Rate / Open Interest lấy từ `futures_source` ngoài Binance gọi ngắn gọn, trung lập là **`market perp funding`** / **`perp OI`** (tối đa 1 lần cho cụm `market perp funding`) — tuyệt đối **không gọi nhầm là Binance Futures** và **không nhắc tên quảng bá sàn đối thủ** (áp dụng cho cả văn bản lẫn ảnh biểu đồ).
-- **Phân tách 3 phong cách rõ ràng theo khung giờ**:
-  - **07:30 (Daily Close)**: Ghi chú ngắn kiểu trader mở máy đầu ngày — 2–3 đoạn văn ngắn gọn, **KHÔNG dùng gạch đầu dòng**, đi thẳng vào biến động đáng chú ý nhất sau khi đóng nến ngày (kèm ảnh `chart_daily_close.png`).
-  - **14:30 (Anomaly Spotlight)**: Soi điểm bất thường trên thị trường phái sinh — chỉ chọn đúng 1–2 đồng coin có Funding Rate lệch cực đoan nhất hoặc đi ngược thị trường để phân tích tâm lý đám đông đang nghiêng về phe nào (kèm ảnh `chart_futures_pulse.png`).
-  - **20:30 (Pre-US Levels)**: 2 mốc giá / kịch bản quan sát ngắn gọn trước phiên Mỹ — tối đa 2–3 dòng ngắn, nhịp nhanh, trực diện như một tweet của trader thực chiến (kèm ảnh `chart_us_watchlist.png`).
+- **Phân tách 3 phong cách rõ ràng theo khung giờ (đều áp dụng công thức `1 Major + 2 Altcoin`)**:
+  - **07:30 (Daily Close)**: Ghi chú ngắn kiểu trader mở máy đầu ngày — 2–3 đoạn văn ngắn gọn, **KHÔNG dùng gạch đầu dòng**, lấy **1 Major (`$BTC`/`$ETH`/`$SOL`)** làm nền bối cảnh sau khi đóng nến ngày kết hợp **2 Altcoin dẫn đầu từ `top_spot_movers`** (hoặc 1 altcoin spot mover + 1 altcoin funding lệch mạnh) (kèm ảnh `chart_daily_close.png`).
+  - **14:30 (Anomaly Spotlight)**: Soi điểm bất thường trên thị trường phái sinh — lấy **1 Major (`$BTC`/`$ETH`/`$SOL`)** làm mốc chuẩn so sánh và xoáy sâu vào **2 Altcoin có độ lệch Funding Rate mạnh nhất từ `top_futures_funding`** để phân tích tâm lý đám đông đang nghiêng về phe nào (kèm ảnh `chart_futures_pulse.png`).
+  - **20:30 (Pre-US Levels)**: 2 mốc giá / kịch bản quan sát ngắn gọn trước phiên Mỹ — tối đa 2–3 dòng ngắn, nhịp nhanh, trực diện như một tweet của trader thực chiến, kết hợp **1 Major (`$BTC`/`$ETH`/`$SOL`)** làm trụ thị trường + **2 Altcoin nổi bật từ `top_spot_movers`** (hoặc 1 altcoin spot mover + 1 altcoin funding lệch mạnh) (kèm ảnh `chart_us_watchlist.png`).
 
 ## 3. Điều kiện bắt buộc để đăng bài (`square-post`)
 
