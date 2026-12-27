@@ -8,15 +8,18 @@ Mọi agent, trợ lý AI và tác vụ tự động hoá hoạt động trong r
 
 - Các tác vụ Tự động hoá (Scheduled Tasks / Cron / Automations) **TUYỆT ĐỐI KHÔNG** được gọi skill `square-post`, không được chạy bất kỳ lệnh `post-*.mjs` nào, và không được gọi trực tiếp bất kỳ API đăng bài nào lên Binance Square.
 - Mọi tác vụ định kỳ **chỉ được phép dừng lại** ở bước:
-  1. **KHÔNG** gọi mạng bằng `scripts/fetch_market_data.py` trong Scheduled Task (dữ liệu công khai đã được GitHub Actions `.github/workflows/fetch-market-data.yml` cập nhật định kỳ vào `data/latest_market_data.json`). Thay vào đó, đọc trực tiếp `data/latest_market_data.json` đã có sẵn trong repo và kiểm tra trường `timestamp_utc`: nếu file không tồn tại, lỗi định dạng/thiếu `timestamp_utc`, hoặc dữ liệu cũ hơn **90 phút** so với thời điểm hiện tại, phải ghi log vào `logs/` và dừng ngay, tuyệt đối không bịa số liệu.
-  2. Soạn bản nháp theo đúng chuẩn văn phong & minh bạch nguồn ở Mục 2 dựa trên `data/latest_market_data.json` và lưu vào `queue/pending/`.
-  3. Kiểm duyệt bản nháp bằng `python3 scripts/compliance_check.py <đường_dẫn_file>` cho đến khi đạt `RESULT: PASS`.
-  4. Đồng bộ hàng đợi lên repo Private bằng lệnh:
+  1. **KHÔNG** gọi mạng bằng `scripts/fetch_market_data.py` trong Scheduled Task (dữ liệu công khai và 3 ảnh biểu đồ Dark Mode đã được GitHub Actions `.github/workflows/fetch-market-data.yml` cập nhật định kỳ vào `data/latest_market_data.json` và `data/chart_*.png`). Thay vào đó, đọc trực tiếp `data/latest_market_data.json` đã có sẵn trong repo và kiểm tra trường `timestamp_utc`: nếu file không tồn tại, lỗi định dạng/thiếu `timestamp_utc`, hoặc dữ liệu cũ hơn **90 phút** so với thời điểm hiện tại, phải ghi log vào `logs/` và dừng ngay, tuyệt đối không bịa số liệu.
+  2. Soạn bản nháp theo đúng chuẩn văn phong & minh bạch nguồn ở Mục 2 dựa trên `data/latest_market_data.json`, lưu vào `queue/pending/YYYY-MM-DD_HHMM_<slot>.md`, đồng thời sao chép ảnh biểu đồ tương ứng sang `queue/pending/YYYY-MM-DD_HHMM_<slot>.png`:
+     - Khung `07:30`: `data/chart_daily_close.png` → `queue/pending/YYYY-MM-DD_0730_daily_close.png`
+     - Khung `14:30`: `data/chart_futures_pulse.png` → `queue/pending/YYYY-MM-DD_1430_futures_pulse.png`
+     - Khung `20:30`: `data/chart_us_watchlist.png` → `queue/pending/YYYY-MM-DD_2030_us_session_watchlist.png`
+  3. Kiểm duyệt bản nháp bằng `python3 scripts/compliance_check.py <đường_dẫn_file_md>` cho đến khi đạt `RESULT: PASS`.
+  4. Đồng bộ cả file nháp `.md` lẫn ảnh `.png` trong hàng đợi lên repo Private bằng lệnh:
      ```bash
      git add queue/pending/ && git commit -m "draft: <tên_file>" && git push
      ```
      (Chỉ stage `queue/pending/`, không commit log hay file tạm, để các khung giờ sau đối chiếu trùng lặp 12 giờ và người dùng dễ theo dõi.)
-  5. Dừng lại và báo cáo đường dẫn file nháp trong `queue/pending/` để người dùng tự kiểm duyệt.
+  5. Dừng lại và báo cáo đường dẫn cả file `.md` lẫn `.png` trong `queue/pending/` để người dùng tự kiểm duyệt.
 
 ## 2. Quy chuẩn văn phong trader tự nhiên (chống văn phong AI) & minh bạch nguồn dữ liệu
 
@@ -30,19 +33,26 @@ Mọi agent, trợ lý AI và tác vụ tự động hoá hoạt động trong r
   - **Làm tròn số tự nhiên theo cách trader viết**: ưu tiên `$49.3K` hoặc `$49,350` (thay vì `49,348.22 USDT`), `$728M` (thay vì `728.1M USDT Binance Spot volume`), `$60` hoặc `$59.9` (thay vì `59.93 USDT`). **Không lặp lại cụm `Binance Spot` hay `market perp funding` quá 1 lần trong toàn bài.**
   - **Tập trung 1 câu chuyện / góc nhìn sắc nhất từ dữ liệu**: chỉ nhắc 2–3 coin thực sự liên quan thay vì điểm danh đều cả 5 coin. Nêu rõ ý nghĩa của con số (ví dụ: funding âm sâu khi giá ở vùng hỗ trợ cho thấy phe short đang đông dần) với giọng điệu trung lập, tuyệt đối không kêu gọi mua/bán.
   - **Độ dài linh hoạt 350–750 ký tự** để đọc lướt cực nhanh trên điện thoại.
-  - **Đa dạng hóa câu kết**: không lặp lại mãi câu hỏi nhị phân kiểu `A or B first?` và không dán cứng dòng `Data only, not financial advice.` ở mọi bài — có thể kết tự nhiên bằng 1 câu quan sát ngắn, một góc nhìn mở tự nhiên, hoặc thêm gọn `NFA.` / `DYOR.` khi cần.
+  - **Câu kết mở tương tác tự nhiên (bắt buộc)**: kết bài bằng **1 dòng cuối gợi mở ý kiến ngắn gọn** như trader thật trao đổi với cộng đồng (ví dụ hỏi góc nhìn thực chiến về thanh khoản, vị thế hay phản ứng giá), **KHÔNG** lặp lại mẫu câu hỏi nhị phân máy móc kiểu `A or B first?` và **KHÔNG** dán cứng dòng `Data only, not financial advice.` ở mọi bài — có thể thêm gọn `NFA.` / `DYOR.` khi phù hợp.
 - **Minh bạch nguồn dữ liệu nhưng không quảng bá sàn đối thủ**:
   - Số liệu giá và khối lượng lấy từ `spot_source` có thể ghi gọn là **Binance Spot** (tối đa 1 lần trong bài, không lặp lại máy móc ở mỗi dòng).
-  - Số liệu Funding Rate / Open Interest lấy từ `futures_source` ngoài Binance gọi ngắn gọn, trung lập là **`market perp funding`** / **`perp OI`** (tối đa 1 lần cho cụm `market perp funding`) — tuyệt đối **không gọi nhầm là Binance Futures** và **không nhắc tên quảng bá sàn đối thủ**.
+  - Số liệu Funding Rate / Open Interest lấy từ `futures_source` ngoài Binance gọi ngắn gọn, trung lập là **`market perp funding`** / **`perp OI`** (tối đa 1 lần cho cụm `market perp funding`) — tuyệt đối **không gọi nhầm là Binance Futures** và **không nhắc tên quảng bá sàn đối thủ** (áp dụng cho cả văn bản lẫn ảnh biểu đồ).
 - **Phân tách 3 phong cách rõ ràng theo khung giờ**:
-  - **07:30 (Daily Close)**: Ghi chú ngắn kiểu trader mở máy đầu ngày — 2–3 đoạn văn ngắn gọn, **KHÔNG dùng gạch đầu dòng**, đi thẳng vào biến động đáng chú ý nhất sau khi đóng nến ngày.
-  - **14:30 (Anomaly Spotlight)**: Soi điểm bất thường trên thị trường phái sinh — chỉ chọn đúng 1–2 đồng coin có Funding Rate lệch cực đoan nhất hoặc đi ngược thị trường để phân tích tâm lý đám đông đang nghiêng về phe nào.
-  - **20:30 (Pre-US Levels)**: 2 mốc giá / kịch bản quan sát ngắn gọn trước phiên Mỹ — tối đa 2–3 dòng ngắn, nhịp nhanh, trực diện như một tweet của trader thực chiến.
+  - **07:30 (Daily Close)**: Ghi chú ngắn kiểu trader mở máy đầu ngày — 2–3 đoạn văn ngắn gọn, **KHÔNG dùng gạch đầu dòng**, đi thẳng vào biến động đáng chú ý nhất sau khi đóng nến ngày (kèm ảnh `chart_daily_close.png`).
+  - **14:30 (Anomaly Spotlight)**: Soi điểm bất thường trên thị trường phái sinh — chỉ chọn đúng 1–2 đồng coin có Funding Rate lệch cực đoan nhất hoặc đi ngược thị trường để phân tích tâm lý đám đông đang nghiêng về phe nào (kèm ảnh `chart_futures_pulse.png`).
+  - **20:30 (Pre-US Levels)**: 2 mốc giá / kịch bản quan sát ngắn gọn trước phiên Mỹ — tối đa 2–3 dòng ngắn, nhịp nhanh, trực diện như một tweet của trader thực chiến (kèm ảnh `chart_us_watchlist.png`).
 
 ## 3. Điều kiện bắt buộc để đăng bài (`square-post`)
 
 - Chỉ được phép gọi skill `square-post` (hoặc script đăng bài tương ứng) khi và chỉ khi **người dùng chủ động nhắn lệnh xác nhận đích danh tên file nháp** (ví dụ: `queue/pending/2026-12-26_2030_us_session_watchlist.md`) trong khung chat trực tiếp.
 - Trước khi đăng, phải đảm bảo file nháp tồn tại trong `queue/pending/` và vượt qua `python3 scripts/compliance_check.py <file>`.
+- **Cách đăng bài kèm ảnh**:
+  - Nếu tồn tại file ảnh `.png` cùng tên gốc trong `queue/pending/` (ví dụ `queue/pending/YYYY-MM-DD_HHMM_<slot>.png`), đăng bài bằng lệnh:
+    ```bash
+    node .agents/skills/square-post/scripts/post-image.mjs --text "<nội_dung>" --images "<đường_dẫn_png>"
+    ```
+    (**KHÔNG** truyền tham số `--title`).
+  - Nếu không có ảnh `.png` đi kèm, dùng `node .agents/skills/square-post/scripts/post-text.mjs --text "<nội_dung>"`.
 
 ## 4. Quy tắc bảo mật tuyệt đối (API Key & Secrets)
 
@@ -56,11 +66,12 @@ Mọi agent, trợ lý AI và tác vụ tự động hoá hoạt động trong r
 ## 5. Quy trình sau khi đăng bài thành công
 
 Ngay sau khi đăng bài thành công lên Binance Square:
-1. Di chuyển file nháp từ `queue/pending/<tên_file>.md` sang `queue/published/<tên_file>.md`.
-2. Ghi bổ sung thông tin xuất bản vào cuối file đã di chuyển theo định dạng rõ ràng:
+1. Di chuyển file nháp từ `queue/pending/<tên_file>.md` sang `queue/published/<tên_file>.md`; nếu có file ảnh cùng tên `queue/pending/<tên_file>.png`, di chuyển luôn sang `queue/published/<tên_file>.png`.
+2. Ghi bổ sung thông tin xuất bản vào cuối file `.md` đã di chuyển theo định dạng rõ ràng:
    ```markdown
    ---
    Published-At-UTC: <YYYY-MM-DDTHH:MM:SSZ>
    Post-ID: <post_id>
    Post-URL: <https://www.binance.com/...>
    ```
+3. Commit và push cả `queue/pending/` và `queue/published/` lên nhánh `main`.
