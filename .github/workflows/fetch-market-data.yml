@@ -2,8 +2,8 @@ name: Fetch Market Data Snapshot
 
 on:
   schedule:
-    # 07:20, 14:20, 20:20 Asia/Ho_Chi_Minh (UTC+7) — 10 minutes before Antigravity triggers
-    - cron: '20 0,7,13 * * *'
+    # 06:50, 13:50, 19:50 Asia/Ho_Chi_Minh (UTC+7) — 40 minutes before Antigravity triggers
+    - cron: '50 23,6,12 * * *'
   workflow_dispatch:
 
 permissions:

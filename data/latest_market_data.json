@@ -1,143 +1,143 @@
 {
-  "timestamp_utc": "2026-12-27T11:56:15Z",
-  "timestamp_vn": "2026-12-27T18:56:15+07:00",
+  "timestamp_utc": "2026-12-27T14:18:02Z",
+  "timestamp_vn": "2026-12-27T21:18:02+07:00",
   "spot_source": "Binance Spot Public Data (data-api.binance.vision)",
   "futures_source": "Hyperliquid Perpetuals (api.hyperliquid.xyz, 1h funding)",
   "major_pairs": [
     {
       "symbol": "BTCUSDT",
-      "price": 50094.24,
-      "priceChangePercent": 1.655,
-      "quoteVolume": 494162414.56,
-      "lastFundingRatePercent": 0.00125,
-      "lastFundingRateFormatted": "+0.00125%/1h",
+      "price": 49773.87,
+      "priceChangePercent": 0.76,
+      "quoteVolume": 561039416.92,
+      "lastFundingRatePercent": 0.000751,
+      "lastFundingRateFormatted": "+0.00075%/1h",
       "fundingInterval": "1h",
-      "fundingRate8hEquivPercent": 0.01,
-      "openInterestUsd": 2538488000.96,
-      "futuresQuoteVolume": 1361506721.33
+      "fundingRate8hEquivPercent": 0.006005,
+      "openInterestUsd": 2513131571.54,
+      "futuresQuoteVolume": 1498747083.52
     },
     {
       "symbol": "ETHUSDT",
-      "price": 1600.52,
-      "priceChangePercent": 1.724,
-      "quoteVolume": 212884843.47,
-      "lastFundingRatePercent": -0.000162,
-      "lastFundingRateFormatted": "-0.00016%/1h",
+      "price": 1591.89,
+      "priceChangePercent": 0.907,
+      "quoteVolume": 239065551.31,
+      "lastFundingRatePercent": 0.000483,
+      "lastFundingRateFormatted": "+0.00048%/1h",
       "fundingInterval": "1h",
-      "fundingRate8hEquivPercent": -0.001297,
-      "openInterestUsd": 1041998705.72,
-      "futuresQuoteVolume": 222455576.35
+      "fundingRate8hEquivPercent": 0.003865,
+      "openInterestUsd": 1034777124.47,
+      "futuresQuoteVolume": 270443735.91
     },
     {
       "symbol": "SOLUSDT",
-      "price": 60.65,
-      "priceChangePercent": 1.083,
-      "quoteVolume": 61474009.78,
-      "lastFundingRatePercent": 0.001128,
-      "lastFundingRateFormatted": "+0.00113%/1h",
-      "fundingInterval": "1h",
-      "fundingRate8hEquivPercent": 0.009028,
-      "openInterestUsd": 295029305.29,
-      "futuresQuoteVolume": 99923010.35
-    },
-    {
-      "symbol": "BNBUSDT",
-      "price": 471.3,
-      "priceChangePercent": 1.137,
-      "quoteVolume": 17657575.74,
+      "price": 60.37,
+      "priceChangePercent": 0.266,
+      "quoteVolume": 69561754.85,
       "lastFundingRatePercent": 0.00125,
       "lastFundingRateFormatted": "+0.00125%/1h",
       "fundingInterval": "1h",
       "fundingRate8hEquivPercent": 0.01,
-      "openInterestUsd": 20695398.03,
-      "futuresQuoteVolume": 1701237.53
+      "openInterestUsd": 292295839.11,
+      "futuresQuoteVolume": 95751520.73
+    },
+    {
+      "symbol": "BNBUSDT",
+      "price": 469.6,
+      "priceChangePercent": 0.708,
+      "quoteVolume": 19548672.1,
+      "lastFundingRatePercent": 0.00125,
+      "lastFundingRateFormatted": "+0.00125%/1h",
+      "fundingInterval": "1h",
+      "fundingRate8hEquivPercent": 0.01,
+      "openInterestUsd": 20732189.25,
+      "futuresQuoteVolume": 2101349.82
     }
   ],
   "top_spot_movers": [
     {
       "symbol": "ETHUSDT",
-      "price": 1600.52,
-      "priceChangePercent": 1.724,
-      "quoteVolume": 212884843.47
+      "price": 1591.89,
+      "priceChangePercent": 0.907,
+      "quoteVolume": 239065551.31
     },
     {
       "symbol": "BTCUSDT",
-      "price": 50094.24,
-      "priceChangePercent": 1.655,
-      "quoteVolume": 494162414.56
+      "price": 49773.87,
+      "priceChangePercent": 0.76,
+      "quoteVolume": 561039416.92
     },
     {
       "symbol": "SOLUSDT",
-      "price": 60.65,
-      "priceChangePercent": 1.083,
-      "quoteVolume": 61474009.78
+      "price": 60.37,
+      "priceChangePercent": 0.266,
+      "quoteVolume": 69561754.85
     }
   ],
   "top_futures_funding": [
     {
-      "asset": "INIT",
-      "symbol": "INIT-PERP",
-      "markPrice": 0.24684,
-      "lastFundingRatePercent": -0.5,
-      "lastFundingRateFormatted": "-0.50000%/1h",
-      "fundingInterval": "1h",
-      "fundingRate8hEquivPercent": -4.0,
-      "fundingRate8hEquivFormatted": "-4.0000%/8h-eq",
-      "direction": "negative",
-      "quoteVolume": 5705667.17,
-      "openInterestUsd": 1459058.9
-    },
-    {
       "asset": "BIGTIME",
       "symbol": "BIGTIME-PERP",
-      "markPrice": 0.00543,
-      "lastFundingRatePercent": -0.358906,
-      "lastFundingRateFormatted": "-0.35891%/1h",
+      "markPrice": 0.005039,
+      "lastFundingRatePercent": -0.227526,
+      "lastFundingRateFormatted": "-0.22753%/1h",
       "fundingInterval": "1h",
-      "fundingRate8hEquivPercent": -2.871248,
-      "fundingRate8hEquivFormatted": "-2.8712%/8h-eq",
+      "fundingRate8hEquivPercent": -1.820205,
+      "fundingRate8hEquivFormatted": "-1.8202%/8h-eq",
       "direction": "negative",
-      "quoteVolume": 3256998.25,
-      "openInterestUsd": 1248842.14
+      "quoteVolume": 3636863.22,
+      "openInterestUsd": 1028026.64
     },
     {
       "asset": "DYM",
       "symbol": "DYM-PERP",
-      "markPrice": 0.00883,
-      "lastFundingRatePercent": -0.10481,
-      "lastFundingRateFormatted": "-0.10481%/1h",
+      "markPrice": 0.00906,
+      "lastFundingRatePercent": -0.148199,
+      "lastFundingRateFormatted": "-0.14820%/1h",
       "fundingInterval": "1h",
-      "fundingRate8hEquivPercent": -0.83848,
-      "fundingRate8hEquivFormatted": "-0.8385%/8h-eq",
+      "fundingRate8hEquivPercent": -1.185592,
+      "fundingRate8hEquivFormatted": "-1.1856%/8h-eq",
       "direction": "negative",
-      "quoteVolume": 1145807.53,
-      "openInterestUsd": 340728.59
+      "quoteVolume": 1320819.82,
+      "openInterestUsd": 414206.63
+    },
+    {
+      "asset": "INIT",
+      "symbol": "INIT-PERP",
+      "markPrice": 0.20712,
+      "lastFundingRatePercent": -0.082283,
+      "lastFundingRateFormatted": "-0.08228%/1h",
+      "fundingInterval": "1h",
+      "fundingRate8hEquivPercent": -0.65826,
+      "fundingRate8hEquivFormatted": "-0.6583%/8h-eq",
+      "direction": "negative",
+      "quoteVolume": 6681180.35,
+      "openInterestUsd": 1513022.78
     },
     {
       "asset": "MOVE",
       "symbol": "MOVE-PERP",
-      "markPrice": 0.004262,
-      "lastFundingRatePercent": -0.058592,
-      "lastFundingRateFormatted": "-0.05859%/1h",
+      "markPrice": 0.004206,
+      "lastFundingRatePercent": -0.060999,
+      "lastFundingRateFormatted": "-0.06100%/1h",
       "fundingInterval": "1h",
-      "fundingRate8hEquivPercent": -0.468733,
-      "fundingRate8hEquivFormatted": "-0.4687%/8h-eq",
+      "fundingRate8hEquivPercent": -0.487989,
+      "fundingRate8hEquivFormatted": "-0.4880%/8h-eq",
       "direction": "negative",
-      "quoteVolume": 1645959.45,
-      "openInterestUsd": 802050.5
+      "quoteVolume": 1492723.94,
+      "openInterestUsd": 768726.17
     },
     {
-      "asset": "RUNE",
-      "symbol": "RUNE-PERP",
-      "markPrice": 0.49501,
-      "lastFundingRatePercent": -0.048442,
-      "lastFundingRateFormatted": "-0.04844%/1h",
+      "asset": "MEME",
+      "symbol": "MEME-PERP",
+      "markPrice": 0.00037,
+      "lastFundingRatePercent": -0.024152,
+      "lastFundingRateFormatted": "-0.02415%/1h",
       "fundingInterval": "1h",
-      "fundingRate8hEquivPercent": -0.387534,
-      "fundingRate8hEquivFormatted": "-0.3875%/8h-eq",
+      "fundingRate8hEquivPercent": -0.193217,
+      "fundingRate8hEquivFormatted": "-0.1932%/8h-eq",
       "direction": "negative",
-      "quoteVolume": 597789.91,
-      "openInterestUsd": 2545647.53
+      "quoteVolume": 267363.21,
+      "openInterestUsd": 973573.52
     }
   ]
 }
