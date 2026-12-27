@@ -8,8 +8,8 @@ Mọi agent, trợ lý AI và tác vụ tự động hoá hoạt động trong r
 
 - Các tác vụ Tự động hoá (Scheduled Tasks / Cron / Automations) **TUYỆT ĐỐI KHÔNG** được gọi skill `square-post`, không được chạy bất kỳ lệnh `post-*.mjs` nào, và không được gọi trực tiếp bất kỳ API đăng bài nào lên Binance Square.
 - Mọi tác vụ định kỳ **chỉ được phép dừng lại** ở bước:
-  1. Thu thập dữ liệu thị trường thật bằng `python3 scripts/fetch_market_data.py` (nếu lỗi API phải ghi log vào `logs/` và dừng ngay, tuyệt đối không bịa số liệu).
-  2. Soạn bản nháp theo đúng chuẩn văn phong & minh bạch nguồn ở Mục 2 và lưu vào `queue/pending/`.
+  1. **KHÔNG** gọi mạng bằng `scripts/fetch_market_data.py` trong Scheduled Task (dữ liệu công khai đã được GitHub Actions `.github/workflows/fetch-market-data.yml` cập nhật định kỳ vào `data/latest_market_data.json`). Thay vào đó, đọc trực tiếp `data/latest_market_data.json` đã có sẵn trong repo và kiểm tra trường `timestamp_utc`: nếu file không tồn tại, lỗi định dạng/thiếu `timestamp_utc`, hoặc dữ liệu cũ hơn **90 phút** so với thời điểm hiện tại, phải ghi log vào `logs/` và dừng ngay, tuyệt đối không bịa số liệu.
+  2. Soạn bản nháp theo đúng chuẩn văn phong & minh bạch nguồn ở Mục 2 dựa trên `data/latest_market_data.json` và lưu vào `queue/pending/`.
   3. Kiểm duyệt bản nháp bằng `python3 scripts/compliance_check.py <đường_dẫn_file>` cho đến khi đạt `RESULT: PASS`.
   4. Đồng bộ hàng đợi lên repo Private bằng lệnh:
      ```bash

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fetch public Spot (Binance Vision) & Perpetual Futures (Hyperliquid) market data
-and save structured output to logs/latest_market_data.json.
+and save structured output to data/latest_market_data.json.
 
 Uses only Python 3 standard library modules. Exits with code 1 on any HTTP/network error
 without fabricating placeholder data.
@@ -332,8 +332,8 @@ def build_market_snapshot(spot_24hr, hl_payload) -> dict:
 
 def main() -> None:
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    logs_dir = os.path.join(repo_root, "logs")
-    output_path = os.path.join(logs_dir, "latest_market_data.json")
+    data_dir = os.path.join(repo_root, "data")
+    output_path = os.path.join(data_dir, "latest_market_data.json")
 
     print(f"Fetching Spot 24h data from {SPOT_24HR_URL} ...")
     spot_24hr = request_json(SPOT_24HR_URL)
@@ -345,7 +345,7 @@ def main() -> None:
 
     snapshot = build_market_snapshot(spot_24hr, hl_payload)
 
-    os.makedirs(logs_dir, exist_ok=True)
+    os.makedirs(data_dir, exist_ok=True)
     with open(output_path, "w", encoding="utf-8") as fh:
         json.dump(snapshot, fh, indent=2, ensure_ascii=False)
         fh.write("\n")
