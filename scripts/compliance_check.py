@@ -21,7 +21,8 @@ PLATFORM_MAX_CHARS = 2100
 
 MIN_CASHTAGS = 1
 MAX_CASHTAGS = 3
-CASHTAG_REGEX = re.compile(r"(?<![A-Za-z0-9])\$[A-Z0-9]{2,10}(?![A-Za-z0-9])")
+# Match alphabetic crypto cashtags only (e.g. $BTC, $SOL), avoiding dollar amounts like $49.3K, $49,350, $60, or $728M
+CASHTAG_REGEX = re.compile(r"(?<![A-Za-z0-9])\$[A-Z]{2,10}\b")
 
 FORBIDDEN_KEYWORDS = [
     "buy now",
