@@ -7,9 +7,12 @@ without fabricating placeholder data.
 """
 
 import datetime
+import http.client
 import json
 import os
+import socket
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -20,6 +23,7 @@ SPOT_SOURCE_LABEL = "Binance Spot Public Data (data-api.binance.vision)"
 FUTURES_SOURCE_LABEL = "Hyperliquid Perpetuals (api.hyperliquid.xyz, 1h funding)"
 
 HTTP_TIMEOUT_SECONDS = 15
+RETRY_DELAYS_SECONDS = (5, 10, 20, 30)
 USER_AGENT = "binance-square-bot/1.0 (+https://github.com/tuandatdl/binance-square-bot)"
 
 MAIN_SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT"]
@@ -35,8 +39,23 @@ EXCLUDED_STABLECOINS = {
 SPOT_MIN_QUOTE_VOLUME = 50_000_000.0
 
 
-def request_json(url: str, payload=None):
-    """Perform an HTTP GET or JSON POST request and return parsed JSON, exiting on failure."""
+def is_retryable_http_status(status: int) -> bool:
+    """Return True for transient HTTP status codes (429 Too Many Requests, 5xx)."""
+    return status == 429 or 500 <= status < 600
+
+
+def request_json(
+    url: str,
+    payload=None,
+    retry_delays=RETRY_DELAYS_SECONDS,
+    sleep_fn=time.sleep,
+):
+    """Perform an HTTP GET or JSON POST request with progressive backoff retries on transient errors.
+
+    Retries up to len(retry_delays) times (default 4 retries: 5s, 10s, 20s, 30s) on
+    network/DNS/timeout errors (URLError, socket.gaierror, TimeoutError, OSError,
+    HTTPException) and HTTP 429/5xx responses. Exits with code 1 if all attempts fail.
+    """
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "application/json",
@@ -48,55 +67,78 @@ def request_json(url: str, payload=None):
         headers["Content-Type"] = "application/json"
         method = "POST"
 
-    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
-    try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
-            status = getattr(resp, "status", resp.getcode())
-            if status != 200:
-                print(
-                    f"[ERROR] Unexpected HTTP status {status} from {url}",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw)
-    except urllib.error.HTTPError as exc:
+    max_retries = len(retry_delays)
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
+        retryable_error = None
         body_preview = ""
+
         try:
-            body_preview = exc.read().decode("utf-8", errors="replace").strip()[:300]
-        except Exception:
-            pass
-        print(
-            f"[ERROR] HTTP Error {exc.code} ({exc.reason}) while requesting URL: {url}",
-            file=sys.stderr,
-        )
-        if body_preview:
-            print(f"[ERROR] Response body: {body_preview}", file=sys.stderr)
-        sys.exit(1)
-    except urllib.error.URLError as exc:
-        print(
-            f"[ERROR] Network/URL Error while requesting URL: {url} -> {exc.reason}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    except TimeoutError as exc:
-        print(
-            f"[ERROR] Request timed out ({HTTP_TIMEOUT_SECONDS}s) for URL: {url} -> {exc}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
-        print(
-            f"[ERROR] Failed to decode JSON response from URL: {url} -> {exc}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    except OSError as exc:
-        print(
-            f"[ERROR] OS/Socket error while requesting URL: {url} -> {exc}",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+                status = getattr(resp, "status", resp.getcode())
+                if status != 200:
+                    err_msg = f"Unexpected HTTP status {status} from {url}"
+                    if is_retryable_http_status(status):
+                        retryable_error = err_msg
+                    else:
+                        print(f"[ERROR] {err_msg}", file=sys.stderr)
+                        sys.exit(1)
+                else:
+                    raw = resp.read().decode("utf-8")
+                    return json.loads(raw)
+        except urllib.error.HTTPError as exc:
+            try:
+                body_preview = exc.read().decode("utf-8", errors="replace").strip()[:300]
+            except Exception:
+                pass
+            err_msg = f"HTTP Error {exc.code} ({exc.reason}) while requesting URL: {url}"
+            if is_retryable_http_status(exc.code):
+                retryable_error = err_msg
+            else:
+                print(f"[ERROR] {err_msg}", file=sys.stderr)
+                if body_preview:
+                    print(f"[ERROR] Response body: {body_preview}", file=sys.stderr)
+                sys.exit(1)
+        except urllib.error.URLError as exc:
+            retryable_error = (
+                f"Network/URL Error while requesting URL: {url} -> {exc.reason}"
+            )
+        except socket.gaierror as exc:
+            retryable_error = (
+                f"DNS resolution error while requesting URL: {url} -> {exc}"
+            )
+        except TimeoutError as exc:
+            retryable_error = (
+                f"Request timed out ({HTTP_TIMEOUT_SECONDS}s) for URL: {url} -> {exc}"
+            )
+        except http.client.HTTPException as exc:
+            retryable_error = f"HTTP client error while requesting URL: {url} -> {exc}"
+        except OSError as exc:
+            retryable_error = f"OS/Socket error while requesting URL: {url} -> {exc}"
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+            print(
+                f"[ERROR] Failed to decode JSON response from URL: {url} -> {exc}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        if attempt < max_retries:
+            delay = retry_delays[attempt]
+            print(
+                f"[WARN] {retryable_error} — retrying in {delay}s "
+                f"(retry {attempt + 1}/{max_retries})...",
+                file=sys.stderr,
+            )
+            sleep_fn(delay)
+        else:
+            print(
+                f"[ERROR] {retryable_error} (exhausted {max_retries} retries)",
+                file=sys.stderr,
+            )
+            if body_preview:
+                print(f"[ERROR] Response body: {body_preview}", file=sys.stderr)
+            sys.exit(1)
+
 
 
 def to_float(value, default=None):
