@@ -4,22 +4,31 @@ Mọi agent, trợ lý AI và tác vụ tự động hoá hoạt động trong r
 
 ---
 
-## 1. Cấm tự động đăng bài trong Scheduled Tasks (Tự động hoá định kỳ)
+## 0. Kiến trúc tự động hoá 3 tầng (Tách bạch trách nhiệm & khóa an toàn)
 
-- Các tác vụ Tự động hoá (Scheduled Tasks / Cron / Automations) **TUYỆT ĐỐI KHÔNG** được gọi skill `square-post`, không được chạy bất kỳ lệnh `post-*.mjs` nào, và không được gọi trực tiếp bất kỳ API đăng bài nào lên Binance Square.
-- Mọi tác vụ định kỳ **chỉ được phép dừng lại** ở bước:
+Hệ thống vận hành theo mô hình **3 tầng độc lập** để vừa đảm bảo tự động hoàn toàn, vừa không vượt quyền mạng hoặc vượt rào kiểm duyệt:
+1. **Tầng 1 — GitHub Actions #1 (`.github/workflows/fetch-market-data.yml`)**: Chạy theo lịch (`06:50`, `13:50`, `19:50` giờ VN — sớm 40 phút) để thu thập dữ liệu giá/funding công khai vào `data/latest_market_data.json` và vẽ 3 ảnh biểu đồ Dark Mode (`data/chart_*.png`), sau đó push lên nhánh `main`.
+2. **Tầng 2 — Antigravity Scheduled Tasks (`07:30`, `14:30`, `20:30` giờ VN — Offline Draft Only)**: Chạy hoàn toàn cục bộ trên repo, **KHÔNG** gọi API bên ngoài và **KHÔNG** tự đăng bài. Chỉ đọc `data/latest_market_data.json` (độ tươi ≤ 120 phút), soạn bản nháp đúng chuẩn văn phong & công thức `1 Major + 2 Altcoin`, ghép ảnh `.png`, kiểm duyệt lần 1 bằng `scripts/compliance_check.py` và push cặp `.md` + `.png` vào `queue/pending/` trên nhánh `main`.
+3. **Tầng 3 — GitHub Actions #2 (`.github/workflows/auto-publish.yml`)**: Tự động kích hoạt khi có file `.md` mới được push vào `queue/pending/` trên `main` (hoặc chạy tay qua `workflow_dispatch`). Kiểm tra khóa trần an toàn (**tối đa 3 bài/ngày** theo giờ VN), xử lý tối đa **1 file mới nhất mỗi lượt**, chạy **kiểm duyệt lần 2** bằng `scripts/compliance_check.py`, gọi `post-image.mjs` (nếu có `.png` đi kèm) hoặc `post-text.mjs` bằng secret `BINANCE_SQUARE_OPENAPI_KEY`, rồi di chuyển `.md` + `.png` sang `queue/published/` kèm metadata và push lại lên `main` với `[skip ci]` để chặn vòng lặp vô hạn. Nếu gặp lỗi API hoặc thiếu secret, file được giữ nguyên trong `queue/pending/` để xử lý thủ công.
+
+---
+
+## 1. Cấm tự động đăng bài trong Antigravity Scheduled Tasks (Tầng 2 — Offline Only)
+
+- Các tác vụ Tự động hoá của Antigravity (Scheduled Tasks / Cron / Automations) **TUYỆT ĐỐI KHÔNG** được gọi skill `square-post`, không được chạy bất kỳ lệnh `post-*.mjs` nào, và không được gọi trực tiếp bất kỳ API đăng bài nào lên Binance Square.
+- Mọi tác vụ định kỳ của Antigravity **chỉ được phép dừng lại** ở bước:
   1. **KHÔNG** gọi mạng bằng `scripts/fetch_market_data.py` trong Scheduled Task (dữ liệu công khai và 3 ảnh biểu đồ Dark Mode đã được GitHub Actions `.github/workflows/fetch-market-data.yml` cập nhật định kỳ vào `data/latest_market_data.json` và `data/chart_*.png`). Thay vào đó, đọc trực tiếp `data/latest_market_data.json` đã có sẵn trong repo và kiểm tra trường `timestamp_utc`: nếu file không tồn tại, lỗi định dạng/thiếu `timestamp_utc`, hoặc dữ liệu cũ hơn **120 phút** (2 giờ) so với thời điểm hiện tại, phải ghi log vào `logs/` và dừng ngay, tuyệt đối không bịa số liệu.
   2. Soạn bản nháp theo đúng chuẩn văn phong & minh bạch nguồn ở Mục 2 dựa trên `data/latest_market_data.json`, lưu vào `queue/pending/YYYY-MM-DD_HHMM_<slot>.md`, đồng thời sao chép ảnh biểu đồ tương ứng sang `queue/pending/YYYY-MM-DD_HHMM_<slot>.png`:
      - Khung `07:30`: `data/chart_daily_close.png` → `queue/pending/YYYY-MM-DD_0730_daily_close.png`
      - Khung `14:30`: `data/chart_futures_pulse.png` → `queue/pending/YYYY-MM-DD_1430_futures_pulse.png`
      - Khung `20:30`: `data/chart_us_watchlist.png` → `queue/pending/YYYY-MM-DD_2030_us_session_watchlist.png`
-  3. Kiểm duyệt bản nháp bằng `python3 scripts/compliance_check.py <đường_dẫn_file_md>` cho đến khi đạt `RESULT: PASS`.
+  3. Kiểm duyệt lần 1 bằng `python3 scripts/compliance_check.py <đường_dẫn_file_md>` cho đến khi đạt `RESULT: PASS`.
   4. Đồng bộ cả file nháp `.md` lẫn ảnh `.png` trong hàng đợi lên repo Private bằng lệnh:
      ```bash
      git add queue/pending/ && git commit -m "draft: <tên_file>" && git push
      ```
-     (Chỉ stage `queue/pending/`, không commit log hay file tạm, để các khung giờ sau đối chiếu trùng lặp 12 giờ và người dùng dễ theo dõi.)
-  5. Dừng lại và báo cáo đường dẫn cả file `.md` lẫn `.png` trong `queue/pending/` để người dùng tự kiểm duyệt.
+     (Chỉ stage `queue/pending/`, không commit log hay file tạm; hành động push lên `main` sẽ tự kích hoạt Tầng 3 `.github/workflows/auto-publish.yml` kiểm duyệt lần 2 và xuất bản.)
+  5. Dừng lại và báo cáo đường dẫn cả file `.md` lẫn `.png` trong `queue/pending/`.
 
 ## 2. Quy chuẩn văn phong trader tự nhiên (chống văn phong AI) & minh bạch nguồn dữ liệu
 
@@ -46,8 +55,9 @@ Mọi agent, trợ lý AI và tác vụ tự động hoá hoạt động trong r
 
 ## 3. Điều kiện bắt buộc để đăng bài (`square-post`)
 
-- Chỉ được phép gọi skill `square-post` (hoặc script đăng bài tương ứng) khi và chỉ khi **người dùng chủ động nhắn lệnh xác nhận đích danh tên file nháp** (ví dụ: `queue/pending/2026-12-26_2030_us_session_watchlist.md`) trong khung chat trực tiếp.
-- Trước khi đăng, phải đảm bảo file nháp tồn tại trong `queue/pending/` và vượt qua `python3 scripts/compliance_check.py <file>`.
+- **Trong phiên chat tương tác (Agent thủ công)**: chỉ được phép gọi skill `square-post` (hoặc script đăng bài tương ứng) khi và chỉ khi **người dùng chủ động nhắn lệnh xác nhận đích danh tên file nháp** (ví dụ: `queue/pending/2026-12-26_2030_us_session_watchlist.md`) trong khung chat trực tiếp.
+- **Trong luồng tự động hoá (Tầng 3)**: chỉ được thực thi qua workflow `.github/workflows/auto-publish.yml` trên GitHub Actions sau khi thỏa khóa trần **tối đa 3 bài/ngày (UTC+7)** và vượt qua **kiểm duyệt lần 2** bằng `python3 scripts/compliance_check.py <file>`.
+- Trước khi đăng ở mọi luồng, phải đảm bảo file nháp tồn tại trong `queue/pending/` và đạt `RESULT: PASS` từ `python3 scripts/compliance_check.py <file>`.
 - **Cách đăng bài kèm ảnh**:
   - Nếu tồn tại file ảnh `.png` cùng tên gốc trong `queue/pending/` (ví dụ `queue/pending/YYYY-MM-DD_HHMM_<slot>.png`), đăng bài bằng lệnh:
     ```bash
@@ -59,10 +69,10 @@ Mọi agent, trợ lý AI và tác vụ tự động hoá hoạt động trong r
 ## 4. Quy tắc bảo mật tuyệt đối (API Key & Secrets)
 
 - Chỉ được đọc `BINANCE_SQUARE_OPENAPI_KEY` từ:
-  - Biến môi trường `BINANCE_SQUARE_OPENAPI_KEY`, hoặc
+  - Biến môi trường `BINANCE_SQUARE_OPENAPI_KEY` (hoặc GitHub Actions Repository Secret `secrets.BINANCE_SQUARE_OPENAPI_KEY` trong Tầng 3), hoặc
   - File cấu hình cục bộ `~/.config/binance-square/openapi-key`.
 - **KHÔNG BAO GIỜ** truyền API key qua tham số dòng lệnh (CLI flags/arguments).
-- **KHÔNG BAO GIỜ** in ra màn hình, ghi vào file log (`logs/`), ghi vào bản nháp, hoặc commit/push API key lên Git.
+- **KHÔNG BAO GIỜ** in ra màn hình, ghi vào file log (`logs/`), in ra log GitHub Actions, ghi vào bản nháp, hoặc commit/push API key lên Git.
 - Không yêu cầu người dùng dán API key trực tiếp dưới dạng văn bản thuần khi không cần thiết.
 
 ## 5. Quy trình sau khi đăng bài thành công

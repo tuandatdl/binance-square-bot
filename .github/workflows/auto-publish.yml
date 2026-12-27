@@ -1,0 +1,151 @@
+name: Auto-Publish Pending Draft to Binance Square
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'queue/pending/*.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: auto-publish-square
+  cancel-in-progress: false
+
+jobs:
+  auto-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Check pending drafts and daily publish cap
+        id: check
+        run: |
+          set -euo pipefail
+
+          # Ignore .gitkeep and non-.md files; sort newest-first by YYYY-MM-DD_HHMM filename
+          PENDING_FILES="$(find queue/pending -maxdepth 1 -type f -name '*.md' | sort -r || true)"
+          if [ -z "$PENDING_FILES" ]; then
+            echo "No pending .md drafts found in queue/pending/. Exiting cleanly."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          DRAFT_MD="$(printf '%s\n' "$PENDING_FILES" | head -n 1)"
+          echo "Latest pending draft selected (max 1 per run): $DRAFT_MD"
+
+          # Daily safety cap: maximum 3 published posts per Vietnam date (UTC+7)
+          TODAY_VN="$(TZ=Asia/Ho_Chi_Minh date +%Y-%m-%d)"
+          PUBLISHED_TODAY="$(find queue/published -maxdepth 1 -type f -name "${TODAY_VN}_*.md" | wc -l | tr -d ' ')"
+          echo "Published count for ${TODAY_VN} (UTC+7): ${PUBLISHED_TODAY}/3"
+
+          if [ "$PUBLISHED_TODAY" -ge 3 ]; then
+            echo "::warning::Daily safety cap reached (${PUBLISHED_TODAY}/3 posts published for ${TODAY_VN} UTC+7). Keeping ${DRAFT_MD} in queue/pending/."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "draft_md=${DRAFT_MD}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=true" >> "$GITHUB_OUTPUT"
+
+      - name: Restore published timestamps and run compliance check
+        if: steps.check.outputs.should_publish == 'true'
+        env:
+          DRAFT_MD: ${{ steps.check.outputs.draft_md }}
+        run: |
+          set -euo pipefail
+
+          # Restore git commit timestamps on queue/published/*.md so 12h duplicate check is accurate
+          while IFS= read -r pub_file; do
+            [ -n "$pub_file" ] || continue
+            commit_ts="$(git log -1 --format=%ct -- "$pub_file" 2>/dev/null || true)"
+            if [ -n "$commit_ts" ]; then
+              touch -d "@${commit_ts}" "$pub_file"
+            fi
+          done < <(find queue/published -maxdepth 1 -type f -name '*.md')
+
+          echo "Running second-pass compliance check on ${DRAFT_MD}..."
+          python3 scripts/compliance_check.py "$DRAFT_MD"
+
+      - name: Publish draft to Binance Square and archive
+        if: steps.check.outputs.should_publish == 'true'
+        env:
+          BINANCE_SQUARE_OPENAPI_KEY: ${{ secrets.BINANCE_SQUARE_OPENAPI_KEY }}
+          DRAFT_MD: ${{ steps.check.outputs.draft_md }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${BINANCE_SQUARE_OPENAPI_KEY:-}" ]; then
+            echo "::error::Missing repository secret BINANCE_SQUARE_OPENAPI_KEY. Draft remains in ${DRAFT_MD}."
+            exit 1
+          fi
+
+          DRAFT_PNG="${DRAFT_MD%.md}.png"
+          DRAFT_TEXT="$(cat "$DRAFT_MD")"
+          LOG_FILE="$(mktemp)"
+          trap 'rm -f "$LOG_FILE"' EXIT
+
+          set +e
+          if [ -s "$DRAFT_PNG" ]; then
+            echo "Detected paired chart image: ${DRAFT_PNG}. Publishing via post-image.mjs..."
+            node .agents/skills/square-post/scripts/post-image.mjs \
+              --text "$DRAFT_TEXT" \
+              --images "$DRAFT_PNG" > "$LOG_FILE" 2>&1
+            PUBLISH_RC=$?
+          else
+            echo "No paired chart image found. Publishing via post-text.mjs..."
+            node .agents/skills/square-post/scripts/post-text.mjs \
+              --text "$DRAFT_TEXT" > "$LOG_FILE" 2>&1
+            PUBLISH_RC=$?
+          fi
+          set -e
+
+          cat "$LOG_FILE"
+
+          if [ "$PUBLISH_RC" -ne 0 ]; then
+            echo "::error::Binance Square publish failed (exit code ${PUBLISH_RC}). Draft kept in ${DRAFT_MD} for manual review."
+            exit "$PUBLISH_RC"
+          fi
+
+          POST_ID="$(grep -m1 '^ID: ' "$LOG_FILE" | sed 's/^ID: //' | tr -d '\r' || true)"
+          POST_URL="$(grep -m1 '^Link: ' "$LOG_FILE" | sed 's/^Link: //' | tr -d '\r' || true)"
+          POST_ID="${POST_ID:-unavailable}"
+          POST_URL="${POST_URL:-unavailable}"
+          PUB_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          BASENAME="$(basename "$DRAFT_MD")"
+          DEST_MD="queue/published/${BASENAME}"
+
+          mkdir -p queue/published
+          mv "$DRAFT_MD" "$DEST_MD"
+          if [ -f "$DRAFT_PNG" ]; then
+            mv "$DRAFT_PNG" "queue/published/${BASENAME%.md}.png"
+          fi
+
+          printf '\n---\nPublished-At-UTC: %s\nPost-ID: %s\nPost-URL: %s\n' \
+            "$PUB_UTC" "$POST_ID" "$POST_URL" >> "$DEST_MD"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add queue/pending/ queue/published/
+          git commit -m "publish: ${BASENAME} (Post-ID ${POST_ID}) [skip ci]"
+          git pull --rebase origin main
+          git push origin main
+
+          echo "Published and archived successfully -> ${DEST_MD} (Post-ID: ${POST_ID})"
