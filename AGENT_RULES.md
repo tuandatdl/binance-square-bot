@@ -7,8 +7,8 @@ Mọi agent, trợ lý AI và tác vụ tự động hoá hoạt động trong r
 ## 0. Kiến trúc tự động hoá 3 tầng (Tách bạch trách nhiệm & khóa an toàn)
 
 Hệ thống vận hành theo mô hình **3 tầng độc lập** để vừa đảm bảo tự động hoàn toàn, vừa không vượt quyền mạng hoặc vượt rào kiểm duyệt:
-1. **Tầng 1 — GitHub Actions #1 (`.github/workflows/fetch-market-data.yml`)**: Chạy theo lịch (`06:50`, `13:50`, `19:50` giờ VN — sớm 40 phút) để thu thập dữ liệu giá/funding công khai vào `data/latest_market_data.json` và vẽ 3 ảnh biểu đồ Dark Mode (`data/chart_*.png`), sau đó push lên nhánh `main`.
-2. **Tầng 2 — Antigravity Scheduled Tasks (`07:30`, `14:30`, `20:30` giờ VN — Offline Draft Only)**: Chạy hoàn toàn cục bộ trên repo, **KHÔNG** gọi API bên ngoài và **KHÔNG** tự đăng bài. Chỉ đọc `data/latest_market_data.json` (độ tươi ≤ 120 phút), soạn bản nháp đúng chuẩn văn phong & công thức `1 Major + 2 Altcoin`, ghép ảnh `.png`, kiểm duyệt lần 1 bằng `scripts/compliance_check.py` và push cặp `.md` + `.png` vào `queue/pending/` trên nhánh `main`.
+1. **Tầng 1 — GitHub Actions #1 (`.github/workflows/fetch-market-data.yml`)**: Chạy theo lịch (`06:17/06:43`, `13:17/13:43`, `19:17/19:43` giờ VN — 2 lịch phút lẻ dự phòng) để thu thập dữ liệu giá/funding công khai vào `data/latest_market_data.json` và xuất 3 ảnh biểu đồ **Minimal Swiss Card** 2x Retina (`data/chart_*.png`), sau đó push lên nhánh `main`.
+2. **Tầng 2 — Antigravity Scheduled Tasks (`07:30`, `14:30`, `20:30` giờ VN — Offline Draft Only)**: Chạy hoàn toàn cục bộ trên repo, **KHÔNG** gọi API bên ngoài và **KHÔNG** tự đăng bài. Chỉ đọc `data/latest_market_data.json` (độ tươi ≤ 120 phút), soạn bản nháp đúng chuẩn văn phong Discover & công thức `1 Major + 2 Altcoin`, ghép ảnh `.png`, kiểm duyệt lần 1 bằng `scripts/compliance_check.py` và push cặp `.md` + `.png` vào `queue/pending/` trên nhánh `main`.
 3. **Tầng 3 — GitHub Actions #2 (`.github/workflows/auto-publish.yml`)**: Tự động kích hoạt khi có file `.md` mới được push vào `queue/pending/` trên `main` (hoặc chạy tay qua `workflow_dispatch`). Kiểm tra khóa trần an toàn (**tối đa 3 bài/ngày** theo giờ VN), xử lý tối đa **1 file mới nhất mỗi lượt**, chạy **kiểm duyệt lần 2** bằng `scripts/compliance_check.py`, gọi `post-image.mjs` (nếu có `.png` đi kèm) hoặc `post-text.mjs` bằng secret `BINANCE_SQUARE_OPENAPI_KEY`, rồi di chuyển `.md` + `.png` sang `queue/published/` kèm metadata và push lại lên `main` với `[skip ci]` để chặn vòng lặp vô hạn. Nếu gặp lỗi API hoặc thiếu secret, file được giữ nguyên trong `queue/pending/` để xử lý thủ công.
 
 ---
@@ -17,7 +17,7 @@ Hệ thống vận hành theo mô hình **3 tầng độc lập** để vừa đ
 
 - Các tác vụ Tự động hoá của Antigravity (Scheduled Tasks / Cron / Automations) **TUYỆT ĐỐI KHÔNG** được gọi skill `square-post`, không được chạy bất kỳ lệnh `post-*.mjs` nào, và không được gọi trực tiếp bất kỳ API đăng bài nào lên Binance Square.
 - Mọi tác vụ định kỳ của Antigravity **chỉ được phép dừng lại** ở bước:
-  1. **KHÔNG** gọi mạng bằng `scripts/fetch_market_data.py` trong Scheduled Task (dữ liệu công khai và 3 ảnh biểu đồ Dark Mode đã được GitHub Actions `.github/workflows/fetch-market-data.yml` cập nhật định kỳ vào `data/latest_market_data.json` và `data/chart_*.png`). Thay vào đó, đọc trực tiếp `data/latest_market_data.json` đã có sẵn trong repo và kiểm tra trường `timestamp_utc`: nếu file không tồn tại, lỗi định dạng/thiếu `timestamp_utc`, hoặc dữ liệu cũ hơn **120 phút** (2 giờ) so với thời điểm hiện tại, phải ghi log vào `logs/` và dừng ngay, tuyệt đối không bịa số liệu.
+  1. **KHÔNG** gọi mạng bằng `scripts/fetch_market_data.py` trong Scheduled Task (dữ liệu công khai và 3 ảnh biểu đồ Minimal Swiss Card đã được GitHub Actions `.github/workflows/fetch-market-data.yml` cập nhật định kỳ vào `data/latest_market_data.json` và `data/chart_*.png`). Thay vào đó, đọc trực tiếp `data/latest_market_data.json` đã có sẵn trong repo và kiểm tra trường `timestamp_utc`: nếu file không tồn tại, lỗi định dạng/thiếu `timestamp_utc`, hoặc dữ liệu cũ hơn **120 phút** (2 giờ) so với thời điểm hiện tại, phải ghi log vào `logs/` và dừng ngay, tuyệt đối không bịa số liệu.
   2. Soạn bản nháp theo đúng chuẩn văn phong & minh bạch nguồn ở Mục 2 dựa trên `data/latest_market_data.json`, lưu vào `queue/pending/YYYY-MM-DD_HHMM_<slot>.md`, đồng thời sao chép ảnh biểu đồ tương ứng sang `queue/pending/YYYY-MM-DD_HHMM_<slot>.png`:
      - Khung `07:30`: `data/chart_daily_close.png` → `queue/pending/YYYY-MM-DD_0730_daily_close.png`
      - Khung `14:30`: `data/chart_futures_pulse.png` → `queue/pending/YYYY-MM-DD_1430_futures_pulse.png`
@@ -30,28 +30,37 @@ Hệ thống vận hành theo mô hình **3 tầng độc lập** để vừa đ
      (Chỉ stage `queue/pending/`, không commit log hay file tạm; hành động push lên `main` sẽ tự kích hoạt Tầng 3 `.github/workflows/auto-publish.yml` kiểm duyệt lần 2 và xuất bản.)
   5. Dừng lại và báo cáo đường dẫn cả file `.md` lẫn `.png` trong `queue/pending/`.
 
-## 2. Quy chuẩn văn phong trader tự nhiên (chống văn phong AI) & minh bạch nguồn dữ liệu
+## 2. Quy chuẩn viết bài Binance Square Discover (chống văn phong AI) & minh bạch nguồn dữ liệu
 
+- **Cấu trúc 3 phần chuẩn Discover (bắt buộc cho cả 3 khung giờ)**:
+  1. **Dòng 1 — Scroll-stopping Hook (tối đa 1–2 câu ngắn)**:
+     - Đặt `$cashtag` chính ngay trong **8 từ đầu tiên**.
+     - Nêu thẳng **điểm tương phản hoặc bất thường** sắc nhất từ dữ liệu (ví dụ: `$BTC` đứng yên nhưng 2 altcoin hút thanh khoản mạnh, hoặc `market perp funding` âm sâu bất thường so với `$BTC`).
+     - **TUYỆT ĐỐI KHÔNG** mở bài kiểu bản tin khô như `"$BTC closed the daily session flat around..."` hay tường thuật lại giá đóng cửa một cách đều đều.
+  2. **Phần thân — Ngắn gọn, dễ lướt trên mobile (tối đa 2–3 đoạn siêu ngắn, tổng bài ~450–900 ký tự)**:
+     - **Không đọc lại toàn bộ bảng số liệu** (mọi số liệu chi tiết đã hiển thị trên ảnh Minimal Swiss Card). Chỉ chọn **2–3 con số đắt nhất** để làm sắc câu chuyện.
+     - Bắt buộc có **1 câu giải mã cơ chế/dòng tiền khách quan** (ví dụ: thanh khoản spot đang xoay vòng sang mid-cap khi trụ lớn đi ngang, hay vị thế short đang bị nén chặt trên nhóm perp vốn hóa nhỏ) — giọng điệu trung lập, tuyệt đối không kêu gọi mua/bán.
+  3. **Dòng cuối — Câu hỏi A/B kích bình luận + `NFA`**:
+     - Kết bài bằng **1 câu hỏi đối lập 2 vế (A/B) thật ngắn** gắn đúng mã `$cashtag` trong bài để người đọc dễ chọn phe trong 3 giây (ví dụ: `"Real spot rotation into $HOME, or just thin-liquidity noise while $BTC sits under $50K?"`).
+     - **Không** dùng cấu trúc câu lặp máy móc giống nhau giữa các bài (thay đổi góc đối lập bám sát dữ liệu từng phiên), **không** kêu gọi mua/bán, và kết thúc gọn với `NFA`.
 - **Văn phong khách quan, tự nhiên như trader thật**:
   - **Cấm** viết tiêu đề hoàn toàn bằng chữ in hoa (`ALL CAPS`).
   - **Tối đa 1 dấu chấm than (`!`)** trong toàn bộ bài viết.
   - **Cấm** giật tít kiểu `"BREAKING"`, `"URGENT"` hoặc ngôn từ kích động/lùa gà.
 - **Quy tắc chống văn phong AI (bắt buộc)**:
   - **TUYỆT ĐỐI KHÔNG** dùng nhãn chuyên mục kèm dấu hai chấm ở đầu bài (cấm `Daily Close Recap:`, `US Session Watchlist:`, `Futures Pulse:` hay các nhãn khuôn mẫu tương tự).
-  - **TUYỆT ĐỐI KHÔNG** mở thân bài bằng các câu dẫn rập khuôn kiểu `Key Binance Spot...`, `Here are the key levels...`, `Here is a breakdown...`.
-  - **Làm tròn số tự nhiên theo cách trader viết**: ưu tiên `$49.3K` hoặc `$49,350` (thay vì `49,348.22 USDT`), `$728M` (thay vì `728.1M USDT Binance Spot volume`), `$60` hoặc `$59.9` (thay vì `59.93 USDT`). **Không lặp lại cụm `Binance Spot` hay `market perp funding` quá 1 lần trong toàn bài.**
+  - **TUYỆT ĐỐI KHÔNG** mở thân bài bằng các câu dẫn rập khuôn kiểu `Key Binance Spot...`, `Here are the key levels...`, `Here is a breakdown...`, hoặc câu tường thuật khô như `$BTC closed the daily session flat around...`.
+  - **Làm tròn số tự nhiên theo cách trader viết**: ưu tiên `$49.2K` hoặc `$49,200` (thay vì `49,174.22 USDT`), `$784M` (thay vì `784.1M USDT Binance Spot volume`), `$60` hoặc `$59.8` (thay vì `59.81 USDT`). Với coin giá nhỏ, giữ số thập phân gọn dễ đọc (như `$0.0093`, `$0.00466`). **Không lặp lại cụm `Binance Spot` hay `market perp funding` quá 1 lần trong toàn bài.**
   - **Công thức phân phối bắt buộc (`1 Major + 2 Altcoin đang nóng` — luôn đủ đúng 3 `$cashtag`)**:
-    - Mọi bài nháp ở cả 3 khung giờ **BẮT BUỘC** có **đúng 3 `$cashtag` duy nhất** (trong đó ít nhất 1 thẻ là altcoin ngoài `$BTC/$ETH/$SOL/$BNB`, chuẩn nhất là đúng tỷ lệ **1 Major + 2 Altcoin**) để vừa giữ độ phủ tìm kiếm vừa tránh trôi feed vì chỉ nhắc toàn coin lớn.
-    - Tập trung 1 câu chuyện / góc nhìn sắc nhất từ dữ liệu — chỉ đi sâu đúng 3 đồng coin này (1 Major làm nền bối cảnh + 2 Altcoin đang có sóng/funding lệch mạnh), không điểm danh dàn trải 5 coin. Nêu rõ ý nghĩa của con số (ví dụ: funding âm sâu khi giá ở vùng hỗ trợ cho thấy phe short đang đông dần) với giọng điệu trung lập, tuyệt đối không kêu gọi mua/bán.
-  - **Độ dài linh hoạt 350–750 ký tự** để đọc lướt cực nhanh trên điện thoại.
-  - **Câu kết mở tương tác tự nhiên (bắt buộc)**: kết bài bằng **1 dòng cuối gợi mở ý kiến ngắn gọn** như trader thật trao đổi với cộng đồng (ví dụ hỏi góc nhìn thực chiến về thanh khoản, vị thế hay phản ứng giá), **KHÔNG** lặp lại mẫu câu hỏi nhị phân máy móc kiểu `A or B first?` và **KHÔNG** dán cứng dòng `Data only, not financial advice.` ở mọi bài — có thể thêm gọn `NFA.` / `DYOR.` khi phù hợp.
+    - Mọi bài nháp ở cả 3 khung giờ **BẮT BUỘC** có **đúng 3 `$cashtag` duy nhất** theo tỷ lệ **1 Major (`$BTC`/`$ETH`/`$SOL`/`$BNB`) + 2 Altcoin** (trong đó ít nhất 1 thẻ là altcoin ngoài nhóm Major) để tối ưu độ phủ Discover và tránh trôi feed.
+    - Tập trung vào 1 câu chuyện / điểm tương phản sắc nhất xoay quanh đúng 3 đồng coin này, không điểm danh dàn trải 5 coin. Không trùng bộ 3 `$cashtag` với bất kỳ bài nào trong `queue/pending/` hoặc `queue/published/` trong 12 giờ gần nhất.
 - **Minh bạch nguồn dữ liệu nhưng không quảng bá sàn đối thủ**:
   - Số liệu giá và khối lượng lấy từ `spot_source` có thể ghi gọn là **Binance Spot** (tối đa 1 lần trong bài, không lặp lại máy móc ở mỗi dòng).
   - Số liệu Funding Rate / Open Interest lấy từ `futures_source` ngoài Binance gọi ngắn gọn, trung lập là **`market perp funding`** / **`perp OI`** (tối đa 1 lần cho cụm `market perp funding`) — tuyệt đối **không gọi nhầm là Binance Futures** và **không nhắc tên quảng bá sàn đối thủ** (áp dụng cho cả văn bản lẫn ảnh biểu đồ).
-- **Phân tách 3 phong cách rõ ràng theo khung giờ (đều áp dụng công thức `1 Major + 2 Altcoin`)**:
-  - **07:30 (Daily Close)**: Ghi chú ngắn kiểu trader mở máy đầu ngày — 2–3 đoạn văn ngắn gọn, **KHÔNG dùng gạch đầu dòng**, lấy **1 Major (`$BTC`/`$ETH`/`$SOL`)** làm nền bối cảnh sau khi đóng nến ngày kết hợp **2 Altcoin dẫn đầu từ `top_spot_movers`** (hoặc 1 altcoin spot mover + 1 altcoin funding lệch mạnh) (kèm ảnh `chart_daily_close.png`).
-  - **14:30 (Anomaly Spotlight)**: Soi điểm bất thường trên thị trường phái sinh — lấy **1 Major (`$BTC`/`$ETH`/`$SOL`)** làm mốc chuẩn so sánh và xoáy sâu vào **2 Altcoin có độ lệch Funding Rate mạnh nhất từ `top_futures_funding`** để phân tích tâm lý đám đông đang nghiêng về phe nào (kèm ảnh `chart_futures_pulse.png`).
-  - **20:30 (Pre-US Levels)**: 2 mốc giá / kịch bản quan sát ngắn gọn trước phiên Mỹ — tối đa 2–3 dòng ngắn, nhịp nhanh, trực diện như một tweet của trader thực chiến, kết hợp **1 Major (`$BTC`/`$ETH`/`$SOL`)** làm trụ thị trường + **2 Altcoin nổi bật từ `top_spot_movers`** (hoặc 1 altcoin spot mover + 1 altcoin funding lệch mạnh) (kèm ảnh `chart_us_watchlist.png`).
+- **Phân tách 3 góc nhìn rõ ràng theo khung giờ (đều áp dụng cấu trúc Discover + công thức `1 Major + 2 Altcoin`)**:
+  - **07:30 (Daily Close)**: Hook nêu ngay sự tương phản giữa **1 Major (`$BTC`/`$ETH`/`$SOL`)** đi ngang/giữ mốc sau đóng nến ngày với **2 Altcoin hút thanh khoản nhất từ `top_spot_movers`** (hoặc 1 altcoin spot mover + 1 altcoin funding lệch mạnh); 2–3 đoạn siêu ngắn **KHÔNG gạch đầu dòng**, 2–3 con số đắt nhất + 1 câu đọc dòng tiền xoay vòng + câu hỏi A/B ngắn kết bằng `NFA` (kèm ảnh `chart_daily_close.png`).
+  - **14:30 (Futures Pulse — Derivatives Anomaly)**: Hook mở ngay bằng độ lệch `market perp funding` cực đoan của **2 Altcoin từ `top_futures_funding`** đặt cạnh sự bình lặng của **1 Major (`$BTC`/`$ETH`/`$SOL`)**; 2–3 đoạn siêu ngắn với 2–3 con số funding/OI đắt nhất + 1 câu giải mã trạng thái nén vị thế short/long khách quan + câu hỏi A/B ngắn kết bằng `NFA` (kèm ảnh `chart_futures_pulse.png`).
+  - **20:30 (US Session Watchlist)**: Hook sắc, nhịp nhanh đặt ngay điểm tương phản thanh khoản trước giờ mở phiên Mỹ giữa **1 Major (`$BTC`/`$ETH`/`$SOL`)** và **2 Altcoin thanh khoản cao từ `top_spot_movers`** (hoặc 1 altcoin spot thanh khoản cao + 1 altcoin funding lệch mạnh); 2–3 đoạn siêu ngắn chọn lọc 2–3 mốc giá/vol đắt nhất + 1 câu đọc cơ chế thanh khoản trước phiên Mỹ + câu hỏi A/B ngắn kết bằng `NFA` (kèm ảnh `chart_us_watchlist.png`).
 
 ## 3. Điều kiện bắt buộc để đăng bài (`square-post`)
 
