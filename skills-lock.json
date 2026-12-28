@@ -1,5 +1,19 @@
 {
   "skills": {
+    "aiz-infographic": {
+      "commit": "8091d49a3d8e1e3d4020b7f1b73ecbf3cca71f9a",
+      "computedHash": "e5273eeed1f092d6b43f44f061b433da755023744ccea4860d319ed4f0036cc0",
+      "skillPath": "SKILL.md",
+      "source": "aizzaku/aiz-infographic",
+      "sourceType": "github"
+    },
+    "frontend-design": {
+      "commit": "719bc4d770751e89b8937629f83a2f87bcdef070",
+      "computedHash": "83485963700bcf11d5bf78118facb301676b69d918fee2e45a95e7f1a2840f6c",
+      "skillPath": "skills/frontend-design/SKILL.md",
+      "source": "anthropics/skills",
+      "sourceType": "github"
+    },
     "square-post": {
       "commit": "3e13cce63e11233006ebc6f2bbaa3a24fb5a62e3",
       "computedHash": "3c06fc4a83595d915dfab8df8d172027243f1992006e93fc35c6cdb81a04dacb",

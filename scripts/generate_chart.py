@@ -1,70 +1,73 @@
 #!/usr/bin/env python3
-"""Generate three 1200x675 (16:9) Binance Dark Mode market snapshot charts from
-data/latest_market_data.json:
-  - data/chart_daily_close.png
-  - data/chart_futures_pulse.png
-  - data/chart_us_watchlist.png
+"""Generate three 2400x1350 (16:9, 2x Retina) Minimal Swiss Card market snapshot
+charts from data/latest_market_data.json using HTML/CSS + Playwright Chromium:
+  - data/chart_daily_close.png   (07:30 Daily Close)
+  - data/chart_futures_pulse.png (14:30 Futures Pulse)
+  - data/chart_us_watchlist.png  (20:30 US Session Watchlist)
 
-Uses matplotlib (Agg backend). Never displays competitor exchange names.
+Offline-safe typography (zero external network calls). Never displays competitor
+exchange names.
 """
 
+from __future__ import annotations
+
 import datetime
+import html
 import json
 import os
+import struct
 import sys
+from typing import Any
 
-import matplotlib
+from playwright.sync_api import sync_playwright
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from matplotlib.patches import FancyBboxPatch, Rectangle
+VIEWPORT_WIDTH = 1200
+VIEWPORT_HEIGHT = 675
+DEVICE_SCALE_FACTOR = 2
+EXPECTED_PIXELS = (
+    VIEWPORT_WIDTH * DEVICE_SCALE_FACTOR,
+    VIEWPORT_HEIGHT * DEVICE_SCALE_FACTOR,
+)
 
-# Binance Dark Mode Palette
-BG_COLOR = "#0B0E11"
-CARD_COLOR = "#1E2329"
-INNER_CARD_COLOR = "#161A1E"
-BORDER_COLOR = "#2B3139"
-TEXT_PRIMARY = "#EAECEF"
-TEXT_SECONDARY = "#848E9C"
-ACCENT_GOLD = "#F0B90B"
-GREEN = "#0ECB81"
-GREEN_BG = "#102E24"
-RED = "#F6465D"
-RED_BG = "#35161D"
-NEUTRAL_BG = "#252B33"
+FOOTER_SOURCE = "Source: Binance Spot 24h & Market Perp Data · NFA"
 
-FIG_WIDTH = 12.0
-FIG_HEIGHT = 6.75
-FIG_DPI = 100  # 1200 x 675 px exact
-
-WATERMARK_TEXT = "Market Data Snapshot | NFA"
-
-plt.rcParams["font.family"] = "sans-serif"
-plt.rcParams["font.sans-serif"] = [
-    "DejaVu Sans",
-    "Liberation Sans",
-    "Arial",
-    "Helvetica",
-    "sans-serif",
-]
-plt.rcParams["axes.unicode_minus"] = False
-plt.rcParams["text.parse_math"] = False
+# Guardrail against accidental competitor exchange leakage in rendered HTML
+FORBIDDEN_TERMS = (
+    "hyperliquid",
+    "bybit",
+    "okx",
+    "coinbase",
+    "kraken",
+    "bitget",
+    "kucoin",
+    "deribit",
+    "gate.io",
+    "mexc",
+)
 
 
 def strip_usdt(symbol: str) -> str:
     """Return base asset name from a USDT pair or -PERP symbol."""
-    if symbol.endswith("USDT"):
-        return symbol[:-4]
-    if symbol.endswith("-PERP"):
-        return symbol[:-5]
-    return symbol
+    s = str(symbol or "")
+    if s.endswith("USDT"):
+        return s[:-4]
+    if s.endswith("-PERP"):
+        return s[:-5]
+    return s
 
 
-def format_price(price) -> str:
-    """Format price concisely the way active traders read it."""
+def esc(value: Any) -> str:
+    """HTML-escape any value safely."""
+    return html.escape(str(value if value is not None else ""), quote=True)
+
+
+def format_price(price: Any) -> str:
+    """Format asset prices cleanly across BTC ($49,188) down to micro-caps ($0.00469)."""
     if price is None:
         return "N/A"
     p = float(price)
+    if p <= 0:
+        return "$0.00"
     if p >= 1000:
         return f"${p:,.0f}"
     if p >= 100:
@@ -72,12 +75,21 @@ def format_price(price) -> str:
     if p >= 1:
         return f"${p:,.2f}"
     if p >= 0.01:
-        return f"${p:.4f}"
-    return f"${p:.5f}"
+        formatted = f"{p:.4f}".rstrip("0")
+        if len(formatted.split(".")[1]) < 2:
+            formatted = f"{p:.2f}"
+        return f"${formatted}"
+    if p >= 0.0001:
+        formatted = f"{p:.6f}".rstrip("0")
+        if len(formatted.split(".")[1]) < 4:
+            formatted = f"{p:.4f}"
+        return f"${formatted}"
+    formatted = f"{p:.8f}".rstrip("0")
+    return f"${formatted}"
 
 
-def format_compact_usd(value) -> str:
-    """Format large USD figures as $2.52B, $505M, $6.11M, or $151K."""
+def format_compact_usd(value: Any) -> str:
+    """Format large USD figures as $2.52B, $780M, $22.0M, $1.43M, or $92K."""
     if value is None:
         return "N/A"
     v = float(value)
@@ -96,13 +108,22 @@ def format_compact_usd(value) -> str:
     return f"{sign}${abs_v:.0f}"
 
 
-def format_pct(value, decimals: int = 2) -> str:
+def format_pct(value: Any, decimals: int = 2) -> str:
     """Format percentage with explicit + or - sign."""
     if value is None:
         return "N/A"
     v = float(value)
     sign = "+" if v > 0 else ""
     return f"{sign}{v:.{decimals}f}%"
+
+
+def format_funding_hero(value: Any) -> str:
+    """Format hero funding rate concisely so it stays crisp at 68-74px display size."""
+    if value is None:
+        return "N/A"
+    v = float(value)
+    decimals = 2 if abs(v) >= 0.1 else 3
+    return format_pct(v, decimals)
 
 
 def format_utc_label(timestamp_utc: str) -> str:
@@ -116,818 +137,1370 @@ def format_utc_label(timestamp_utc: str) -> str:
         return timestamp_utc
 
 
-def pct_colors(value):
-    """Return (fg_color, bg_color) based on sign of value."""
-    if value is None or float(value) == 0:
-        return TEXT_SECONDARY, NEUTRAL_BG
-    if float(value) > 0:
-        return GREEN, GREEN_BG
-    return RED, RED_BG
+def tone_class(value: Any) -> str:
+    """Return semantic CSS tone class: 'up', 'down', or 'flat'."""
+    if value is None:
+        return "flat"
+    v = float(value)
+    if v > 0:
+        return "up"
+    if v < 0:
+        return "down"
+    return "flat"
 
 
-def draw_rounded_box(
-    ax,
-    x: float,
-    y: float,
-    w: float,
-    h: float,
-    facecolor: str,
-    edgecolor: str = BORDER_COLOR,
-    linewidth: float = 1.0,
-    rounding: float = 0.015,
-    zorder: int = 2,
-):
-    """Draw a rounded rectangle in normalized [0, 1] canvas coordinates."""
-    patch = FancyBboxPatch(
-        (x, y),
-        w,
-        h,
-        boxstyle=f"round,pad=0,rounding_size={rounding}",
-        facecolor=facecolor,
-        edgecolor=edgecolor,
-        linewidth=linewidth,
-        zorder=zorder,
-    )
-    ax.add_patch(patch)
-    return patch
+BASE_CSS = """
+:root {
+  --bg: #F7F7F5;
+  --surface: #FFFFFF;
+  --surface-subtle: #FAFAF7;
+  --track: #EFEFE9;
+  --border: #E5E5E0;
+  --border-soft: #EFEFEA;
+  --ink: #111111;
+  --muted: #666660;
+  --gold: #F0B90B;
+  --gold-soft: #FEF8E6;
+  --up: #0E9F6E;
+  --up-bg: #E8F7F1;
+  --down: #DC2626;
+  --down-bg: #FDECEC;
+  --flat-bg: #F1F1EC;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+html, body {
+  width: 1200px;
+  height: 675px;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: Inter, "Helvetica Neue", Arial, "Liberation Sans", system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: geometricPrecision;
+}
+
+.num {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.canvas {
+  width: 1200px;
+  height: 675px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.top-accent {
+  width: 100%;
+  height: 4px;
+  background: var(--gold);
+  flex-shrink: 0;
+}
+
+.frame {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  padding: 24px 36px 20px 36px;
+  min-height: 0;
+}
+
+/* Header */
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.header-left {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.header-bar {
+  width: 4px;
+  height: 36px;
+  background: var(--gold);
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.title {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  line-height: 1.15;
+}
+
+.subtitle {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--muted);
+  margin-top: 3px;
+  line-height: 1.2;
+}
+
+.utc-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.utc-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--gold);
+  flex-shrink: 0;
+}
+
+/* Main Swiss Asymmetric Grid */
+.grid-main {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 432px 1fr;
+  gap: 20px;
+  padding: 20px 0 18px 0;
+  min-height: 0;
+}
+
+.grid-main.wide-left {
+  grid-template-columns: 452px 1fr;
+}
+
+.col-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-height: 0;
+}
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 22px 24px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.card-hero {
+  flex: 1;
+  justify-content: space-between;
+  position: relative;
+}
+
+.card-anchor {
+  flex-shrink: 0;
+  padding: 18px 24px;
+}
+
+.card-table {
+  height: 100%;
+  padding: 20px 24px 16px 24px;
+}
+
+.kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+  text-transform: uppercase;
+}
+
+.kicker-mark {
+  width: 8px;
+  height: 8px;
+  background: var(--gold);
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
+.card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.card-head-title {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--ink);
+}
+
+.card-head-meta {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* Hero Metric Typography */
+.hero-asset-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.hero-symbol {
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  line-height: 1.1;
+}
+
+.hero-symbol-sub {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--muted);
+  margin-left: 4px;
+}
+
+.hero-value-block {
+  margin: 12px 0 14px 0;
+}
+
+.hero-metric {
+  font-size: 72px;
+  font-weight: 800;
+  letter-spacing: -0.035em;
+  line-height: 0.98;
+  white-space: nowrap;
+}
+
+.hero-metric.size-md {
+  font-size: 64px;
+}
+
+.hero-caption {
+  font-size: 13px;
+  color: var(--muted);
+  margin-top: 8px;
+}
+
+.hero-stats {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+.hero-stats.cols-3 {
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+}
+
+.stat-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: 4px;
+  white-space: nowrap;
+}
+
+.stat-val {
+  font-size: 19px;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.stat-val.compact {
+  font-size: 17px;
+}
+
+/* Semantic tones & badges */
+.up { color: var(--up); }
+.down { color: var(--down); }
+.flat { color: var(--muted); }
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 11px;
+  border-radius: 4px;
+  font-size: 13.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  line-height: 1.1;
+}
+
+.pill.up {
+  background: var(--up-bg);
+  color: var(--up);
+}
+
+.pill.down {
+  background: var(--down-bg);
+  color: var(--down);
+}
+
+.pill.flat {
+  background: var(--flat-bg);
+  color: var(--muted);
+}
+
+.pill.hero-pill {
+  font-size: 17px;
+  padding: 6px 12px;
+}
+
+.pill.dir-pill {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 10px;
+}
+
+/* Anchor card (BTC / Major Perp OI / Major Liquidity) */
+.anchor-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+}
+
+.anchor-main {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.anchor-price {
+  font-size: 32px;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+  color: var(--ink);
+  line-height: 1.05;
+  white-space: nowrap;
+}
+
+.anchor-meta {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.anchor-meta strong {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+/* Table rows */
+.table-cols {
+  display: grid;
+  align-items: center;
+  padding: 10px 4px 8px 4px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  text-transform: uppercase;
+  flex-shrink: 0;
+}
+
+.table-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 0;
+}
+
+.t-row {
+  display: grid;
+  align-items: center;
+  padding: 10px 4px;
+  border-bottom: 1px solid var(--border-soft);
+  flex: 1;
+}
+
+.t-row:last-child {
+  border-bottom: none;
+}
+
+.t-row.is-top {
+  background: var(--surface-subtle);
+  margin: 0 -8px;
+  padding-left: 12px;
+  padding-right: 12px;
+  border-radius: 4px;
+}
+
+.rank {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.rank-top {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 22px;
+  background: var(--gold-soft);
+  border: 1px solid var(--gold);
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #8A6700;
+}
+
+.asset-cell {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.asset-name {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.15;
+  white-space: nowrap;
+}
+
+.asset-price {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--muted);
+  margin-top: 2px;
+  white-space: nowrap;
+}
+
+/* Bars */
+.bar-wrap {
+  width: 100%;
+  height: 10px;
+  background: var(--track);
+  border-radius: 3px;
+  overflow: hidden;
+  position: relative;
+}
+
+.bar-fill {
+  height: 100%;
+  border-radius: 3px;
+}
+
+.bar-fill.up { background: var(--up); }
+.bar-fill.down { background: var(--down); }
+.bar-fill.gold { background: var(--gold); }
+.bar-fill.ink { background: var(--ink); }
+
+/* Diverging center-zero bar (Futures Funding) */
+.div-track {
+  width: 100%;
+  height: 12px;
+  background: var(--track);
+  border-radius: 3px;
+  position: relative;
+  overflow: hidden;
+}
+
+.div-zero {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1.5px;
+  background: #BDBDB5;
+  transform: translateX(-50%);
+  z-index: 2;
+}
+
+.div-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 2px;
+  z-index: 1;
+}
+
+.div-fill.down {
+  background: var(--down);
+  right: 50%;
+}
+
+.div-fill.up {
+  background: var(--up);
+  left: 50%;
+}
+
+.right { text-align: right; }
+.center { text-align: center; }
+
+.vol-cell {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.pct-cell {
+  font-size: 16px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+/* Bottom Reference Strip inside right card */
+.ref-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 12px;
+  margin-top: 4px;
+  border-top: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.ref-items {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+
+.ref-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.ref-item strong {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+/* Major Perp OI dual box (Chart 2 bottom-left) */
+.dual-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  margin-top: 10px;
+}
+
+.dual-col {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.dual-col + .dual-col {
+  padding-left: 16px;
+  border-left: 1px solid var(--border);
+}
+
+.dual-asset {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--muted);
+}
+
+.dual-val {
+  font-size: 23px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.dual-sub {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* Major Liquidity compact rows (Chart 3 bottom-left) */
+.major-list {
+  display: flex;
+  flex-direction: column;
+  margin-top: 6px;
+}
+
+.major-row {
+  display: grid;
+  grid-template-columns: 56px 1fr 96px 86px;
+  align-items: center;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.major-row:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.major-sym {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.major-px {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.major-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+/* Empty state */
+.empty-state {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  font-size: 14px;
+  text-align: center;
+}
+
+/* Footer */
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.footer-tag {
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--ink);
+}
+"""
 
 
-def create_base_canvas(title: str, subtitle: str, timestamp_utc: str, footer_left: str):
-    """Create a 1200x675 dark-mode figure with standardized header and footer."""
-    fig = plt.figure(figsize=(FIG_WIDTH, FIG_HEIGHT), dpi=FIG_DPI, facecolor=BG_COLOR)
-    ax = fig.add_axes([0.0, 0.0, 1.0, 1.0], facecolor=BG_COLOR)
-    ax.set_xlim(0.0, 1.0)
-    ax.set_ylim(0.0, 1.0)
-    ax.axis("off")
-
-    # Top thin accent bar
-    ax.add_patch(Rectangle((0.0, 0.992), 1.0, 0.008, facecolor=ACCENT_GOLD, edgecolor="none", zorder=5))
-
-    # Left vertical gold pill beside title
-    draw_rounded_box(ax, 0.036, 0.875, 0.006, 0.075, facecolor=ACCENT_GOLD, edgecolor="none", rounding=0.003, zorder=5)
-
-    # Title & subtitle
-    ax.text(
-        0.052,
-        0.935,
-        title,
-        color=TEXT_PRIMARY,
-        fontsize=21,
-        fontweight="bold",
-        va="center",
-        ha="left",
-        zorder=5,
-    )
-    ax.text(
-        0.052,
-        0.888,
-        subtitle,
-        color=TEXT_SECONDARY,
-        fontsize=11.5,
-        va="center",
-        ha="left",
-        zorder=5,
-    )
-
-    # UTC Timestamp pill (top right)
-    utc_text = format_utc_label(timestamp_utc)
-    draw_rounded_box(ax, 0.775, 0.892, 0.189, 0.050, facecolor=CARD_COLOR, edgecolor=BORDER_COLOR, linewidth=1.0, rounding=0.012, zorder=4)
-    ax.scatter([0.793], [0.917], s=28, color=ACCENT_GOLD, zorder=6)
-    ax.text(
-        0.806,
-        0.917,
-        utc_text,
-        color=TEXT_PRIMARY,
-        fontsize=10.5,
-        fontweight="bold",
-        va="center",
-        ha="left",
-        zorder=6,
-    )
-
-    # Header divider line
-    ax.plot([0.036, 0.964], [0.852, 0.852], color=BORDER_COLOR, linewidth=1.0, zorder=3)
-
-    # Footer divider & text
-    ax.plot([0.036, 0.964], [0.075, 0.075], color=BORDER_COLOR, linewidth=0.8, zorder=3)
-    ax.text(
-        0.036,
-        0.040,
-        footer_left,
-        color=TEXT_SECONDARY,
-        fontsize=9.5,
-        va="center",
-        ha="left",
-        zorder=5,
-    )
-    ax.text(
-        0.964,
-        0.040,
-        WATERMARK_TEXT,
-        color=TEXT_SECONDARY,
-        fontsize=9.5,
-        fontweight="bold",
-        va="center",
-        ha="right",
-        zorder=5,
-    )
-
-    return fig, ax
+def wrap_html(
+    title: str,
+    subtitle: str,
+    timestamp_utc: str,
+    session_tag: str,
+    body_html: str,
+    extra_css: str = "",
+) -> str:
+    """Assemble a self-contained offline HTML document at fixed 1200x675px."""
+    utc_label = format_utc_label(timestamp_utc)
+    doc = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=1200, initial-scale=1" />
+  <title>{esc(title)}</title>
+  <style>{BASE_CSS}{extra_css}</style>
+</head>
+<body>
+  <main class="canvas">
+    <div class="top-accent"></div>
+    <div class="frame">
+      <header class="header">
+        <div class="header-left">
+          <div class="header-bar"></div>
+          <div>
+            <h1 class="title">{esc(title)}</h1>
+            <p class="subtitle">{esc(subtitle)}</p>
+          </div>
+        </div>
+        <div class="utc-badge num">
+          <span class="utc-dot"></span>
+          <span>{esc(utc_label)}</span>
+        </div>
+      </header>
+      {body_html}
+      <footer class="footer">
+        <span>{esc(FOOTER_SOURCE)}</span>
+        <span class="footer-tag num">{esc(session_tag)}</span>
+      </footer>
+    </div>
+  </main>
+</body>
+</html>
+"""
+    lowered = doc.lower()
+    for term in FORBIDDEN_TERMS:
+        if term in lowered:
+            raise ValueError(f"Forbidden competitor term detected in chart HTML: {term}")
+    return doc
 
 
-def save_figure(fig, output_path: str) -> None:
-    """Save figure at exact 1200x675 px resolution and close."""
-    fig.savefig(output_path, dpi=FIG_DPI, facecolor=BG_COLOR)
-    plt.close(fig)
+def find_major(majors: list[dict], symbol: str) -> dict | None:
+    """Locate a major pair entry by exact symbol (e.g., BTCUSDT)."""
+    for item in majors:
+        if item.get("symbol") == symbol:
+            return item
+    return majors[0] if majors else None
 
 
-def generate_daily_close_chart(data: dict, output_path: str) -> None:
-    """Generate data/chart_daily_close.png:
-    Left card: 4 Major Pairs 24h % Change horizontal bar chart + Spot Volume.
-    Right card: Top Spot Movers (>$50M 24h Spot Vol).
+def build_daily_close_html(data: dict) -> str:
+    """07:30 Daily Close:
+    Hero = Top #1 Altcoin Mover (>$10M 24h Spot Vol)
+    Bottom-Left = BTC Anchor
+    Right = Top 5 Altcoin Spot Movers + Major Pairs reference strip.
     """
     majors = data.get("major_pairs", [])[:4]
     movers = data.get("top_spot_movers", [])[:5]
     timestamp_utc = data.get("timestamp_utc", "")
 
-    fig, ax = create_base_canvas(
-        title="Daily Close — 24h Spot Overview",
-        subtitle="Major Pairs 24h % Change & Spot Volume + Top High-Volume Spot Movers",
-        timestamp_utc=timestamp_utc,
-        footer_left="Source: Binance Spot 24h Ticker",
+    btc = find_major(majors, "BTCUSDT")
+    other_majors = [m for m in majors if m.get("symbol") != "BTCUSDT"][:3]
+
+    # Hero selection: Top #1 altcoin mover (> $10M vol), fallback to top major if empty
+    hero_item = movers[0] if movers else (
+        max(majors, key=lambda x: abs(float(x.get("priceChangePercent") or 0.0)))
+        if majors
+        else None
+    )
+    hero_kicker = (
+        "#1 Altcoin Spot Mover · >$10M Vol" if movers else "Top Major Spot Mover"
     )
 
-    # Left Card: Major Pairs
-    left_x, left_y, left_w, left_h = 0.036, 0.105, 0.565, 0.718
-    draw_rounded_box(ax, left_x, left_y, left_w, left_h, facecolor=CARD_COLOR, edgecolor=BORDER_COLOR, linewidth=1.2, rounding=0.018, zorder=2)
-    ax.text(
-        left_x + 0.022,
-        left_y + left_h - 0.042,
-        "MAJOR PAIRS — 24H % & SPOT VOLUME",
-        color=ACCENT_GOLD,
-        fontsize=11,
-        fontweight="bold",
-        va="center",
-        ha="left",
-        zorder=4,
-    )
-    ax.plot([left_x + 0.020, left_x + left_w - 0.020], [left_y + left_h - 0.075, left_y + left_h - 0.075], color=BORDER_COLOR, linewidth=0.9, zorder=3)
-
-    if majors:
-        max_abs_pct = max([abs(float(m.get("priceChangePercent") or 0.0)) for m in majors] + [1.0])
-        # Add headroom so bar stays cleanly inside track
-        scale_max = max_abs_pct * 1.25
-
-        row_top = left_y + left_h - 0.110
-        row_step = 0.145
-        bar_area_x = left_x + 0.165
-        bar_area_w = 0.255
-        zero_x = bar_area_x + bar_area_w * 0.5
-
-        # Subtle vertical zero reference line spanning rows
-        ax.plot(
-            [zero_x, zero_x],
-            [row_top - (len(majors) - 1) * row_step - 0.055, row_top + 0.030],
-            color="#3B424D",
-            linewidth=1.1,
-            linestyle="--",
-            zorder=3,
-        )
-        ax.text(
-            zero_x,
-            row_top + 0.044,
-            "0%",
-            color=TEXT_SECONDARY,
-            fontsize=8.5,
-            va="center",
-            ha="center",
-            zorder=4,
-        )
-
-        for idx, item in enumerate(majors):
-            cy = row_top - idx * row_step - 0.025
-            asset = strip_usdt(item.get("symbol", ""))
-            price = item.get("price")
-            pct = float(item.get("priceChangePercent") or 0.0)
-            vol = item.get("quoteVolume")
-            fg, bg = pct_colors(pct)
-
-            # Row inner card background
-            draw_rounded_box(
-                ax,
-                left_x + 0.018,
-                cy - 0.056,
-                left_w - 0.036,
-                0.112,
-                facecolor=INNER_CARD_COLOR,
-                edgecolor="#242930",
-                linewidth=0.8,
-                rounding=0.012,
-                zorder=2,
-            )
-
-            # Asset & Price (left)
-            ax.text(
-                left_x + 0.036,
-                cy + 0.018,
-                asset,
-                color=TEXT_PRIMARY,
-                fontsize=15.5,
-                fontweight="bold",
-                va="center",
-                ha="left",
-                zorder=5,
-            )
-            ax.text(
-                left_x + 0.036,
-                cy - 0.022,
-                format_price(price),
-                color=TEXT_SECONDARY,
-                fontsize=11,
-                va="center",
-                ha="left",
-                zorder=5,
-            )
-
-            # Bar track
-            track_h = 0.032
-            draw_rounded_box(
-                ax,
-                bar_area_x,
-                cy - track_h / 2,
-                bar_area_w,
-                track_h,
-                facecolor="#121519",
-                edgecolor="none",
-                rounding=0.008,
-                zorder=3,
-            )
-
-            # Diverging bar from zero_x
-            half_w = (bar_area_w * 0.46) * (abs(pct) / scale_max)
-            half_w = max(half_w, 0.006) if pct != 0 else 0.003
-            bx = zero_x if pct >= 0 else zero_x - half_w
-            draw_rounded_box(
-                ax,
-                bx,
-                cy - track_h / 2,
-                half_w,
-                track_h,
-                facecolor=fg,
-                edgecolor="none",
-                rounding=0.006,
-                zorder=4,
-            )
-
-            # Right side: % pill + Spot Volume
-            ax.text(
-                left_x + left_w - 0.032,
-                cy + 0.018,
-                format_pct(pct, 2),
-                color=fg,
-                fontsize=13.5,
-                fontweight="bold",
-                va="center",
-                ha="right",
-                zorder=5,
-            )
-            ax.text(
-                left_x + left_w - 0.032,
-                cy - 0.022,
-                f"Vol {format_compact_usd(vol)}",
-                color=TEXT_SECONDARY,
-                fontsize=10.5,
-                va="center",
-                ha="right",
-                zorder=5,
-            )
-
-    # Right Card: Top Spot Movers
-    right_x, right_y, right_w, right_h = 0.621, 0.105, 0.343, 0.718
-    draw_rounded_box(ax, right_x, right_y, right_w, right_h, facecolor=CARD_COLOR, edgecolor=BORDER_COLOR, linewidth=1.2, rounding=0.018, zorder=2)
-    ax.text(
-        right_x + 0.022,
-        right_y + right_h - 0.042,
-        "TOP SPOT MOVERS (>$10M ALTCOIN VOL)",
-        color=ACCENT_GOLD,
-        fontsize=10.2,
-        fontweight="bold",
-        va="center",
-        ha="left",
-        zorder=4,
-    )
-    ax.plot([right_x + 0.020, right_x + right_w - 0.020], [right_y + right_h - 0.075, right_y + right_h - 0.075], color=BORDER_COLOR, linewidth=0.9, zorder=3)
-
-    if movers:
-        mover_top = right_y + right_h - 0.135
-        mover_step = 0.114
-        for idx, item in enumerate(movers):
-            cy = mover_top - idx * mover_step
-            asset = strip_usdt(item.get("symbol", ""))
-            price = item.get("price")
-            pct = float(item.get("priceChangePercent") or 0.0)
-            vol = item.get("quoteVolume")
-            fg, bg = pct_colors(pct)
-
-            draw_rounded_box(
-                ax,
-                right_x + 0.018,
-                cy - 0.044,
-                right_w - 0.036,
-                0.088,
-                facecolor=INNER_CARD_COLOR,
-                edgecolor="#242930",
-                linewidth=0.8,
-                rounding=0.012,
-                zorder=2,
-            )
-
-            # Rank pill
-            draw_rounded_box(
-                ax,
-                right_x + 0.030,
-                cy - 0.019,
-                0.034,
-                0.038,
-                facecolor="#2A2413",
-                edgecolor=ACCENT_GOLD,
-                linewidth=0.8,
-                rounding=0.008,
-                zorder=4,
-            )
-            ax.text(
-                right_x + 0.047,
-                cy,
-                f"#{idx + 1}",
-                color=ACCENT_GOLD,
-                fontsize=9.5,
-                fontweight="bold",
-                va="center",
-                ha="center",
-                zorder=5,
-            )
-
-            # Asset + price/vol
-            ax.text(
-                right_x + 0.078,
-                cy + 0.015,
-                asset,
-                color=TEXT_PRIMARY,
-                fontsize=13.5,
-                fontweight="bold",
-                va="center",
-                ha="left",
-                zorder=5,
-            )
-            ax.text(
-                right_x + 0.078,
-                cy - 0.019,
-                f"{format_price(price)}  |  Vol {format_compact_usd(vol)}",
-                color=TEXT_SECONDARY,
-                fontsize=9.2,
-                va="center",
-                ha="left",
-                zorder=5,
-            )
-
-            # % Badge on right
-            pill_w = 0.084
-            draw_rounded_box(
-                ax,
-                right_x + right_w - 0.028 - pill_w,
-                cy - 0.021,
-                pill_w,
-                0.042,
-                facecolor=bg,
-                edgecolor="none",
-                rounding=0.009,
-                zorder=4,
-            )
-            ax.text(
-                right_x + right_w - 0.028 - pill_w / 2,
-                cy,
-                format_pct(pct, 2),
-                color=fg,
-                fontsize=10.5,
-                fontweight="bold",
-                va="center",
-                ha="center",
-                zorder=5,
-            )
-
-        if len(movers) < 5:
-            ax.text(
-                right_x + right_w / 2,
-                right_y + 0.042,
-                f"Showing {len(movers)} altcoin USDT pairs above $10M 24h Spot vol",
-                color=TEXT_SECONDARY,
-                fontsize=9,
-                style="italic",
-                va="center",
-                ha="center",
-                zorder=4,
-            )
+    if hero_item:
+        h_asset = strip_usdt(hero_item.get("symbol", ""))
+        h_pct = float(hero_item.get("priceChangePercent") or 0.0)
+        h_tone = tone_class(h_pct)
+        h_price = format_price(hero_item.get("price"))
+        h_vol = format_compact_usd(hero_item.get("quoteVolume"))
+        h_pct_str = format_pct(h_pct, 2)
+        h_size_cls = " size-md" if len(h_pct_str) >= 8 else ""
+        hero_html = f"""
+        <section class="card card-hero">
+          <div>
+            <div class="kicker"><span class="kicker-mark"></span><span>{esc(hero_kicker)}</span></div>
+            <div class="hero-asset-row">
+              <div class="hero-symbol">{esc(h_asset)}<span class="hero-symbol-sub">/ USDT</span></div>
+              <span class="pill {h_tone} dir-pill">24h Leader</span>
+            </div>
+            <div class="hero-value-block">
+              <div class="hero-metric num {h_tone}{h_size_cls}">{esc(h_pct_str)}</div>
+              <div class="hero-caption">24h Spot Price Change · Binance Spot</div>
+            </div>
+          </div>
+          <div class="hero-stats">
+            <div>
+              <div class="stat-label">Spot Price</div>
+              <div class="stat-val num">{esc(h_price)}</div>
+            </div>
+            <div>
+              <div class="stat-label">24h Spot Volume</div>
+              <div class="stat-val num">{esc(h_vol)}</div>
+            </div>
+          </div>
+        </section>
+        """
     else:
-        ax.text(
-            right_x + right_w / 2,
-            right_y + right_h / 2,
-            "No altcoin spot pairs > $10M 24h volume",
-            color=TEXT_SECONDARY,
-            fontsize=11,
-            va="center",
-            ha="center",
-            zorder=4,
+        hero_html = """
+        <section class="card card-hero">
+          <div class="empty-state">No spot mover data available</div>
+        </section>
+        """
+
+    # BTC Anchor card
+    if btc:
+        btc_pct = float(btc.get("priceChangePercent") or 0.0)
+        btc_tone = tone_class(btc_pct)
+        btc_html = f"""
+        <section class="card card-anchor">
+          <div class="anchor-top">
+            <div class="kicker"><span class="kicker-mark"></span><span>BTC Benchmark Anchor</span></div>
+            <span class="pill {btc_tone} num">{esc(format_pct(btc_pct, 2))}</span>
+          </div>
+          <div class="anchor-main">
+            <div class="anchor-price num">{esc(format_price(btc.get("price")))}</div>
+            <div class="card-head-meta">BTC / USDT</div>
+          </div>
+          <div class="anchor-meta num">
+            <span>24h Vol <strong>{esc(format_compact_usd(btc.get("quoteVolume")))}</strong></span>
+            <span>Perp OI <strong>{esc(format_compact_usd(btc.get("openInterestUsd")))}</strong></span>
+          </div>
+        </section>
+        """
+    else:
+        btc_html = ""
+
+    # Right table: Top 5 Altcoin Spot Movers
+    mover_rows_html = []
+    if movers:
+        max_abs = max([abs(float(m.get("priceChangePercent") or 0.0)) for m in movers] + [1.0])
+        for idx, item in enumerate(movers):
+            asset = strip_usdt(item.get("symbol", ""))
+            price = format_price(item.get("price"))
+            pct = float(item.get("priceChangePercent") or 0.0)
+            vol = format_compact_usd(item.get("quoteVolume"))
+            tone = tone_class(pct)
+            bar_pct = max(6.0, min(100.0, (abs(pct) / max_abs) * 100.0))
+            rank_badge = (
+                '<span class="rank-top num">01</span>'
+                if idx == 0
+                else f'<span class="rank num">{idx + 1:02d}</span>'
+            )
+            top_cls = " is-top" if idx == 0 else ""
+            mover_rows_html.append(
+                f"""
+                <div class="t-row daily-cols{top_cls}">
+                  <div>{rank_badge}</div>
+                  <div class="asset-cell">
+                    <span class="asset-name">{esc(asset)}</span>
+                    <span class="asset-price num">{esc(price)}</span>
+                  </div>
+                  <div class="bar-wrap">
+                    <div class="bar-fill {tone}" style="width: {bar_pct:.1f}%;"></div>
+                  </div>
+                  <div class="vol-cell num right">{esc(vol)}</div>
+                  <div class="pct-cell num right {tone}">{esc(format_pct(pct, 2))}</div>
+                </div>
+                """
+            )
+        rows_block = "\n".join(mover_rows_html)
+    else:
+        rows_block = '<div class="empty-state">No altcoin pairs above $10M 24h Spot volume</div>'
+
+    # Major reference strip (ETH, SOL, BNB)
+    ref_parts = []
+    for m in other_majors:
+        sym = strip_usdt(m.get("symbol", ""))
+        px = format_price(m.get("price"))
+        pct = float(m.get("priceChangePercent") or 0.0)
+        t = tone_class(pct)
+        ref_parts.append(
+            f'<span class="ref-item num"><strong>{esc(sym)}</strong> {esc(px)} '
+            f'<span class="{t}">{esc(format_pct(pct, 2))}</span></span>'
         )
+    ref_strip_html = (
+        f"""
+        <div class="ref-strip">
+          <span>Majors</span>
+          <div class="ref-items">{"".join(ref_parts)}</div>
+        </div>
+        """
+        if ref_parts
+        else ""
+    )
 
-    save_figure(fig, output_path)
+    extra_css = """
+    .daily-cols {
+      grid-template-columns: 42px 136px 1fr 94px 104px;
+      gap: 12px;
+    }
+    """
+
+    body_html = f"""
+    <div class="grid-main">
+      <div class="col-stack">
+        {hero_html}
+        {btc_html}
+      </div>
+      <section class="card card-table">
+        <div class="card-head">
+          <div class="card-head-title">Top Altcoin Spot Movers</div>
+          <div class="card-head-meta">24h Vol &gt; $10M · Ranked by |24h %|</div>
+        </div>
+        <div class="table-cols daily-cols">
+          <div>#</div>
+          <div>Pair / Spot</div>
+          <div>24h Momentum</div>
+          <div class="right">24h Vol</div>
+          <div class="right">24h %</div>
+        </div>
+        <div class="table-body">
+          {rows_block}
+        </div>
+        {ref_strip_html}
+      </section>
+    </div>
+    """
+
+    return wrap_html(
+        title="Daily Close · 24h Spot Overview",
+        subtitle="Top High-Volume Altcoin Spot Movers (>$10M) & BTC Benchmark",
+        timestamp_utc=timestamp_utc,
+        session_tag="07:30 DAILY CLOSE",
+        body_html=body_html,
+        extra_css=extra_css,
+    )
 
 
-def generate_futures_pulse_chart(data: dict, output_path: str) -> None:
-    """Generate data/chart_futures_pulse.png:
-    Symmetrical horizontal bar chart (green positive / red negative) displaying Top 5
-    Market Perp Funding (8h-eq %) extremes with Perp OI labels.
+def build_futures_pulse_html(data: dict) -> str:
+    """14:30 Futures Pulse:
+    Hero = Most prominent Perp Funding extreme (8h-eq %) + OI & 1h rate
+    Bottom-Left = Major Perp OI Snapshot (BTC & ETH)
+    Right = Market Perp Funding & OI Overview table with diverging skew bars.
     """
     funding_items = data.get("top_futures_funding", [])[:5]
-    timestamp_utc = data.get("timestamp_utc", "")
-
-    fig, ax = create_base_canvas(
-        title="Futures Pulse — Market Perp Funding Extremes",
-        subtitle="Top 5 Skewed Perpetual Pairs (8h-Equivalent Funding %) & Perp Open Interest",
-        timestamp_utc=timestamp_utc,
-        footer_left="Source: Market Perp Derivatives (8h-equivalent basis scaled from 1h rate)",
-    )
-
-    # Main full-width card
-    card_x, card_y, card_w, card_h = 0.036, 0.105, 0.928, 0.718
-    draw_rounded_box(ax, card_x, card_y, card_w, card_h, facecolor=CARD_COLOR, edgecolor=BORDER_COLOR, linewidth=1.2, rounding=0.018, zorder=2)
-
-    # Column headers inside card
-    header_y = card_y + card_h - 0.042
-    ax.text(card_x + 0.025, header_y, "PAIR / MARK", color=ACCENT_GOLD, fontsize=10.5, fontweight="bold", va="center", ha="left", zorder=4)
-    ax.text(card_x + 0.455, header_y, "MARKET PERP FUNDING (8H-EQ %)", color=ACCENT_GOLD, fontsize=10.5, fontweight="bold", va="center", ha="center", zorder=4)
-    ax.text(card_x + card_w - 0.025, header_y, "PERP OI / 1H RATE", color=ACCENT_GOLD, fontsize=10.5, fontweight="bold", va="center", ha="right", zorder=4)
-
-    ax.plot([card_x + 0.020, card_x + card_w - 0.020], [card_y + card_h - 0.072, card_y + card_h - 0.072], color=BORDER_COLOR, linewidth=0.9, zorder=3)
-
-    # Legend pills on top bar region
-    bar_x0 = card_x + 0.215
-    bar_w = 0.480
-    zero_x = bar_x0 + bar_w * 0.50
-
-    if funding_items:
-        vals = [float(item.get("fundingRate8hEquivPercent") or 0.0) for item in funding_items]
-        max_abs = max([abs(v) for v in vals] + [0.05])
-        scale_max = max_abs * 1.50  # Extra room for crisp bar value labels
-
-        # Symmetrical zero line & scale ticks
-        top_grid_y = card_y + card_h - 0.098
-        bot_grid_y = card_y + 0.058
-
-        ax.plot([zero_x, zero_x], [bot_grid_y, top_grid_y], color="#474D57", linewidth=1.4, zorder=4)
-        for frac, lbl in [
-            (-0.46, f"-{scale_max:.2f}%"),
-            (0.0, "0.00%"),
-            (0.46, f"+{scale_max:.2f}%"),
-        ]:
-            tx = zero_x + bar_w * frac
-            if frac != 0.0:
-                ax.plot([tx, tx], [bot_grid_y, top_grid_y], color="#262C34", linewidth=0.8, linestyle=":", zorder=2)
-            ax.text(
-                tx,
-                bot_grid_y - 0.024,
-                lbl,
-                color=TEXT_SECONDARY,
-                fontsize=9,
-                va="center",
-                ha="center",
-                zorder=4,
-            )
-
-        # Side direction tags
-        ax.text(bar_x0 + 0.008, top_grid_y + 0.005, "<  Shorts Pay Longs (Negative)", color=RED, fontsize=8.8, fontweight="bold", va="center", ha="left", zorder=4)
-        ax.text(bar_x0 + bar_w - 0.008, top_grid_y + 0.005, "Longs Pay Shorts (Positive)  >", color=GREEN, fontsize=8.8, fontweight="bold", va="center", ha="right", zorder=4)
-
-        row_top = card_y + card_h - 0.155
-        row_step = 0.112
-        for idx, item in enumerate(funding_items):
-            cy = row_top - idx * row_step
-            asset = item.get("asset") or strip_usdt(item.get("symbol", ""))
-            mark_px = item.get("markPrice")
-            rate_8h = float(item.get("fundingRate8hEquivPercent") or 0.0)
-            rate_1h = float(item.get("lastFundingRatePercent") or 0.0)
-            oi_usd = item.get("openInterestUsd")
-            fg, bg = pct_colors(rate_8h)
-
-            # Row background band
-            draw_rounded_box(
-                ax,
-                card_x + 0.018,
-                cy - 0.044,
-                card_w - 0.036,
-                0.088,
-                facecolor=INNER_CARD_COLOR,
-                edgecolor="#242930",
-                linewidth=0.8,
-                rounding=0.012,
-                zorder=2,
-            )
-
-            # Rank pill + Asset + Mark Price
-            draw_rounded_box(
-                ax,
-                card_x + 0.030,
-                cy - 0.018,
-                0.032,
-                0.036,
-                facecolor="#2A2413",
-                edgecolor=ACCENT_GOLD,
-                linewidth=0.8,
-                rounding=0.008,
-                zorder=4,
-            )
-            ax.text(
-                card_x + 0.046,
-                cy,
-                f"#{idx + 1}",
-                color=ACCENT_GOLD,
-                fontsize=9.5,
-                fontweight="bold",
-                va="center",
-                ha="center",
-                zorder=5,
-            )
-            ax.text(
-                card_x + 0.075,
-                cy + 0.015,
-                asset,
-                color=TEXT_PRIMARY,
-                fontsize=14,
-                fontweight="bold",
-                va="center",
-                ha="left",
-                zorder=5,
-            )
-            ax.text(
-                card_x + 0.075,
-                cy - 0.019,
-                f"Mark {format_price(mark_px)}",
-                color=TEXT_SECONDARY,
-                fontsize=9.5,
-                va="center",
-                ha="left",
-                zorder=5,
-            )
-
-            # Bar track
-            track_h = 0.036
-            draw_rounded_box(
-                ax,
-                bar_x0,
-                cy - track_h / 2,
-                bar_w,
-                track_h,
-                facecolor="#121519",
-                edgecolor="none",
-                rounding=0.007,
-                zorder=3,
-            )
-
-            # Symmetrical bar extending left (negative) or right (positive) from zero_x
-            bar_len = (bar_w * 0.45) * (abs(rate_8h) / scale_max)
-            bar_len = max(bar_len, 0.008) if rate_8h != 0 else 0.003
-            bx = zero_x if rate_8h >= 0 else zero_x - bar_len
-            draw_rounded_box(
-                ax,
-                bx,
-                cy - track_h / 2,
-                bar_len,
-                track_h,
-                facecolor=fg,
-                edgecolor="none",
-                rounding=0.006,
-                zorder=5,
-            )
-
-            # Funding value label placed cleanly next to bar end (or opposite side if very wide)
-            rate_label = format_pct(rate_8h, 2)
-            if rate_8h < 0:
-                if bx - 0.010 > bar_x0 + 0.075:
-                    ax.text(bx - 0.010, cy, rate_label, color=fg, fontsize=10.5, fontweight="bold", va="center", ha="right", zorder=6)
-                else:
-                    ax.text(zero_x + 0.012, cy, rate_label, color=fg, fontsize=10.5, fontweight="bold", va="center", ha="left", zorder=6)
-            else:
-                if bx + bar_len + 0.010 < bar_x0 + bar_w - 0.075:
-                    ax.text(bx + bar_len + 0.010, cy, rate_label, color=fg, fontsize=10.5, fontweight="bold", va="center", ha="left", zorder=6)
-                else:
-                    ax.text(zero_x - 0.012, cy, rate_label, color=fg, fontsize=10.5, fontweight="bold", va="center", ha="right", zorder=6)
-
-            # Right zone: Perp OI & 1h Funding Rate
-            ax.text(
-                card_x + card_w - 0.032,
-                cy + 0.016,
-                f"Perp OI: {format_compact_usd(oi_usd)}",
-                color=TEXT_PRIMARY,
-                fontsize=11.5,
-                fontweight="bold",
-                va="center",
-                ha="right",
-                zorder=5,
-            )
-            ax.text(
-                card_x + card_w - 0.032,
-                cy - 0.019,
-                f"1h: {format_pct(rate_1h, 3)}/1h",
-                color=TEXT_SECONDARY,
-                fontsize=9.8,
-                va="center",
-                ha="right",
-                zorder=5,
-            )
-    else:
-        ax.text(
-            0.5,
-            0.46,
-            "No perpetual funding data available",
-            color=TEXT_SECONDARY,
-            fontsize=13,
-            va="center",
-            ha="center",
-            zorder=4,
-        )
-
-    save_figure(fig, output_path)
-
-
-def generate_us_watchlist_chart(data: dict, output_path: str) -> None:
-    """Generate data/chart_us_watchlist.png:
-    2x2 grid of Dark Mode overview cards for the 4 major pairs (BTC, ETH, SOL, BNB)
-    showing rounded price, 24h % change, 24h Spot Volume, and Perp OI.
-    """
     majors = data.get("major_pairs", [])[:4]
     timestamp_utc = data.get("timestamp_utc", "")
 
-    fig, ax = create_base_canvas(
-        title="Pre-US Session Watchlist — Major Pairs",
-        subtitle="Spot Price, 24h Change, Spot Volume & Market Perp Open Interest",
-        timestamp_utc=timestamp_utc,
-        footer_left="Source: Binance Spot & Market Perp Derivatives",
+    btc = find_major(majors, "BTCUSDT")
+    eth = find_major(majors, "ETHUSDT")
+
+    # Hero: #1 skewed perpetual pair
+    if funding_items:
+        top = funding_items[0]
+        asset = top.get("asset") or strip_usdt(top.get("symbol", ""))
+        rate_8h = float(top.get("fundingRate8hEquivPercent") or 0.0)
+        rate_1h = float(top.get("lastFundingRatePercent") or 0.0)
+        oi_usd = top.get("openInterestUsd")
+        mark_px = top.get("markPrice")
+        t = tone_class(rate_8h)
+        dir_label = (
+            "Shorts Pay Longs"
+            if rate_8h < 0
+            else ("Longs Pay Shorts" if rate_8h > 0 else "Neutral")
+        )
+        hero_val = format_funding_hero(rate_8h)
+        size_cls = " size-md" if len(hero_val) >= 8 else ""
+        hero_html = f"""
+        <section class="card card-hero">
+          <div>
+            <div class="kicker"><span class="kicker-mark"></span><span>#1 Market Perp Funding Skew</span></div>
+            <div class="hero-asset-row">
+              <div class="hero-symbol">{esc(asset)}<span class="hero-symbol-sub" style="margin-left:1px;">-PERP</span></div>
+              <span class="pill {t} dir-pill">{esc(dir_label)}</span>
+            </div>
+            <div class="hero-value-block">
+              <div class="hero-metric num {t}{size_cls}">{esc(hero_val)}</div>
+              <div class="hero-caption">8h-Equivalent Market Perp Funding Rate</div>
+            </div>
+          </div>
+          <div class="hero-stats cols-3">
+            <div>
+              <div class="stat-label">1h Rate</div>
+              <div class="stat-val compact num {t}">{esc(format_pct(rate_1h, 3))}</div>
+            </div>
+            <div>
+              <div class="stat-label">Perp OI</div>
+              <div class="stat-val compact num">{esc(format_compact_usd(oi_usd))}</div>
+            </div>
+            <div>
+              <div class="stat-label">Mark Price</div>
+              <div class="stat-val compact num">{esc(format_price(mark_px))}</div>
+            </div>
+          </div>
+        </section>
+        """
+    else:
+        hero_html = """
+        <section class="card card-hero">
+          <div class="empty-state">No perpetual funding data available</div>
+        </section>
+        """
+
+    # Major Perp OI Anchor card (BTC & ETH)
+    dual_cols = []
+    for label, pair in (("BTC Perp OI", btc), ("ETH Perp OI", eth)):
+        if pair:
+            f8 = pair.get("fundingRate8hEquivPercent")
+            ft = tone_class(f8)
+            dual_cols.append(
+                f"""
+                <div class="dual-col">
+                  <span class="dual-asset">{esc(label)}</span>
+                  <span class="dual-val num">{esc(format_compact_usd(pair.get("openInterestUsd")))}</span>
+                  <span class="dual-sub num {ft}">{esc(format_pct(f8, 3))} <span style="color:var(--muted);font-weight:500;">8h-eq</span></span>
+                </div>
+                """
+            )
+    anchor_html = (
+        f"""
+        <section class="card card-anchor">
+          <div class="kicker"><span class="kicker-mark"></span><span>Major Perp OI Context</span></div>
+          <div class="dual-grid">
+            {"".join(dual_cols)}
+          </div>
+        </section>
+        """
+        if dual_cols
+        else ""
     )
 
-    # 2x2 grid layout
-    margin_x = 0.036
-    gap_x = 0.024
-    gap_y = 0.030
-    card_w = (1.0 - 2 * margin_x - gap_x) / 2.0  # 0.452
-    top_area = 0.822
-    bot_area = 0.105
-    card_h = (top_area - bot_area - gap_y) / 2.0  # 0.3435
+    # Right table: Top 5 Market Perp Funding & OI
+    rows_html = []
+    if funding_items:
+        max_abs = max(
+            [abs(float(i.get("fundingRate8hEquivPercent") or 0.0)) for i in funding_items]
+            + [0.05]
+        )
+        for idx, item in enumerate(funding_items):
+            asset = item.get("asset") or strip_usdt(item.get("symbol", ""))
+            mark_px = format_price(item.get("markPrice"))
+            rate_8h = float(item.get("fundingRate8hEquivPercent") or 0.0)
+            rate_1h = float(item.get("lastFundingRatePercent") or 0.0)
+            oi_usd = format_compact_usd(item.get("openInterestUsd"))
+            t = tone_class(rate_8h)
+            # Diverging bar spans up to 50% of track width from center
+            half_width = max(3.0, min(49.0, (abs(rate_8h) / max_abs) * 49.0))
+            rank_badge = (
+                '<span class="rank-top num">01</span>'
+                if idx == 0
+                else f'<span class="rank num">{idx + 1:02d}</span>'
+            )
+            top_cls = " is-top" if idx == 0 else ""
+            rows_html.append(
+                f"""
+                <div class="t-row futures-cols{top_cls}">
+                  <div>{rank_badge}</div>
+                  <div class="asset-cell">
+                    <span class="asset-name">{esc(asset)}</span>
+                    <span class="asset-price num">{esc(mark_px)}</span>
+                  </div>
+                  <div class="div-track">
+                    <div class="div-zero"></div>
+                    <div class="div-fill {t}" style="width: {half_width:.1f}%;"></div>
+                  </div>
+                  <div class="right">
+                    <div class="pct-cell num {t}">{esc(format_funding_hero(rate_8h))}</div>
+                    <div class="asset-price num">{esc(format_pct(rate_1h, 3))}/1h</div>
+                  </div>
+                  <div class="vol-cell num right">{esc(oi_usd)}</div>
+                </div>
+                """
+            )
+        rows_block = "\n".join(rows_html)
+    else:
+        rows_block = '<div class="empty-state">No perpetual funding data available</div>'
 
-    positions = [
-        (margin_x, bot_area + card_h + gap_y),  # Top-left: BTC
-        (margin_x + card_w + gap_x, bot_area + card_h + gap_y),  # Top-right: ETH
-        (margin_x, bot_area),  # Bottom-left: SOL
-        (margin_x + card_w + gap_x, bot_area),  # Bottom-right: BNB
-    ]
+    extra_css = """
+    .futures-cols {
+      grid-template-columns: 40px 130px 1fr 112px 92px;
+      gap: 12px;
+    }
+    .legend-dot {
+      display: inline-block;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      margin-right: 5px;
+      vertical-align: middle;
+    }
+    """
 
-    for idx, item in enumerate(majors):
-        if idx >= 4:
-            break
-        cx, cy = positions[idx]
-        asset = strip_usdt(item.get("symbol", ""))
-        price = item.get("price")
-        pct = float(item.get("priceChangePercent") or 0.0)
-        spot_vol = item.get("quoteVolume")
-        perp_oi = item.get("openInterestUsd")
-        fund_8h = item.get("fundingRate8hEquivPercent")
-        fg, bg = pct_colors(pct)
+    body_html = f"""
+    <div class="grid-main">
+      <div class="col-stack">
+        {hero_html}
+        {anchor_html}
+      </div>
+      <section class="card card-table">
+        <div class="card-head">
+          <div class="card-head-title">Market Perp Funding &amp; OI Overview</div>
+          <div class="card-head-meta">Top 5 Skewed Pairs · 8h-eq Basis</div>
+        </div>
+        <div class="table-cols futures-cols">
+          <div>#</div>
+          <div>Pair / Mark</div>
+          <div class="center">Skew (0% Center)</div>
+          <div class="right">8h-eq / 1h</div>
+          <div class="right">Perp OI</div>
+        </div>
+        <div class="table-body">
+          {rows_block}
+        </div>
+        <div class="ref-strip">
+          <div class="ref-items">
+            <span><span class="legend-dot" style="background:var(--down);"></span>Negative: Shorts pay Longs</span>
+            <span><span class="legend-dot" style="background:var(--up);"></span>Positive: Longs pay Shorts</span>
+          </div>
+          <span class="num">8h-eq = 1h × 8</span>
+        </div>
+      </section>
+    </div>
+    """
 
-        # Card shell
-        draw_rounded_box(
-            ax,
-            cx,
-            cy,
-            card_w,
-            card_h,
-            facecolor=CARD_COLOR,
-            edgecolor=BORDER_COLOR,
-            linewidth=1.2,
-            rounding=0.018,
-            zorder=2,
+    return wrap_html(
+        title="Futures Pulse · Market Perp Funding",
+        subtitle="Top Skewed Perpetual Funding Rates (8h-Equivalent) & Perp Open Interest",
+        timestamp_utc=timestamp_utc,
+        session_tag="14:30 FUTURES PULSE",
+        body_html=body_html,
+        extra_css=extra_css,
+    )
+
+
+def build_us_watchlist_html(data: dict) -> str:
+    """20:30 US Session Watchlist:
+    Hero = BTC price & 24h change benchmark + Spot Vol / Perp OI / Funding
+    Bottom-Left = Major Liquidity anchors (ETH, SOL, BNB)
+    Right = High-liquidity Altcoins watchlist ahead of US session (sorted by 24h Spot Vol).
+    """
+    majors = data.get("major_pairs", [])[:4]
+    movers = data.get("top_spot_movers", [])[:5]
+    timestamp_utc = data.get("timestamp_utc", "")
+
+    btc = find_major(majors, "BTCUSDT")
+    other_majors = [m for m in majors if m.get("symbol") != "BTCUSDT"][:3]
+
+    # Sort high-liquidity altcoins by 24h Spot Quote Volume descending for Pre-US focus
+    alt_watchlist = sorted(
+        movers,
+        key=lambda x: float(x.get("quoteVolume") or 0.0),
+        reverse=True,
+    )[:5]
+
+    if btc:
+        btc_px = format_price(btc.get("price"))
+        btc_pct = float(btc.get("priceChangePercent") or 0.0)
+        btc_tone = tone_class(btc_pct)
+        btc_vol = format_compact_usd(btc.get("quoteVolume"))
+        btc_oi = format_compact_usd(btc.get("openInterestUsd"))
+        btc_fund = btc.get("fundingRate8hEquivPercent")
+        btc_fund_tone = tone_class(btc_fund)
+        if btc_fund is not None and abs(float(btc_fund)) < 0.005:
+            btc_fund_tone = ""
+        size_cls = " size-md" if len(btc_px) >= 8 else ""
+        hero_html = f"""
+        <section class="card card-hero">
+          <div>
+            <div class="kicker"><span class="kicker-mark"></span><span>BTC Pre-US Session Benchmark</span></div>
+            <div class="hero-asset-row">
+              <div class="hero-symbol">BTC<span class="hero-symbol-sub">/ USDT</span></div>
+              <span class="pill {btc_tone} hero-pill num">{esc(format_pct(btc_pct, 2))}</span>
+            </div>
+            <div class="hero-value-block">
+              <div class="hero-metric num{size_cls}" style="color:var(--ink);">{esc(btc_px)}</div>
+              <div class="hero-caption">Binance Spot Price · 24h Rolling Window</div>
+            </div>
+          </div>
+          <div class="hero-stats cols-3">
+            <div>
+              <div class="stat-label">24h Spot Vol</div>
+              <div class="stat-val compact num">{esc(btc_vol)}</div>
+            </div>
+            <div>
+              <div class="stat-label">Perp OI</div>
+              <div class="stat-val compact num">{esc(btc_oi)}</div>
+            </div>
+            <div>
+              <div class="stat-label">Funding 8h-eq</div>
+              <div class="stat-val compact num {btc_fund_tone}">{esc(format_pct(btc_fund, 3))}</div>
+            </div>
+          </div>
+        </section>
+        """
+    else:
+        hero_html = """
+        <section class="card card-hero">
+          <div class="empty-state">BTC benchmark data unavailable</div>
+        </section>
+        """
+
+    # Bottom-left: Major Liquidity anchors (ETH, SOL, BNB)
+    major_rows = []
+    for m in other_majors:
+        sym = strip_usdt(m.get("symbol", ""))
+        px = format_price(m.get("price"))
+        pct = float(m.get("priceChangePercent") or 0.0)
+        t = tone_class(pct)
+        vol = format_compact_usd(m.get("quoteVolume"))
+        oi = format_compact_usd(m.get("openInterestUsd"))
+        major_rows.append(
+            f"""
+            <div class="major-row">
+              <span class="major-sym">{esc(sym)}</span>
+              <div>
+                <div class="major-px num">{esc(px)}</div>
+                <div class="major-sub num">OI {esc(oi)}</div>
+              </div>
+              <div class="major-sub num right">Vol {esc(vol)}</div>
+              <div class="right"><span class="pill {t} num" style="font-size:12.5px;padding:4px 8px;">{esc(format_pct(pct, 2))}</span></div>
+            </div>
+            """
         )
 
-        # Subtle directional accent bar on top-left edge
-        draw_rounded_box(
-            ax,
-            cx + 0.018,
-            cy + card_h - 0.072,
-            0.005,
-            0.044,
-            facecolor=ACCENT_GOLD,
-            edgecolor="none",
-            rounding=0.002,
-            zorder=4,
+    majors_card_html = (
+        f"""
+        <section class="card card-anchor" style="padding:16px 24px 14px 24px;">
+          <div class="kicker"><span class="kicker-mark"></span><span>Major Liquidity Anchors</span></div>
+          <div class="major-list">
+            {"".join(major_rows)}
+          </div>
+        </section>
+        """
+        if major_rows
+        else ""
+    )
+
+    # Right table: High-Liquidity Altcoins Watchlist
+    watch_rows = []
+    if alt_watchlist:
+        max_vol = max([float(a.get("quoteVolume") or 0.0) for a in alt_watchlist] + [1.0])
+        for idx, item in enumerate(alt_watchlist):
+            asset = strip_usdt(item.get("symbol", ""))
+            px = format_price(item.get("price"))
+            pct = float(item.get("priceChangePercent") or 0.0)
+            vol_num = float(item.get("quoteVolume") or 0.0)
+            vol_str = format_compact_usd(vol_num)
+            t = tone_class(pct)
+            bar_pct = max(10.0, min(100.0, (vol_num / max_vol) * 100.0))
+            rank_badge = (
+                '<span class="rank-top num">01</span>'
+                if idx == 0
+                else f'<span class="rank num">{idx + 1:02d}</span>'
+            )
+            top_cls = " is-top" if idx == 0 else ""
+            bar_cls = "gold" if idx == 0 else "ink"
+            watch_rows.append(
+                f"""
+                <div class="t-row us-cols{top_cls}">
+                  <div>{rank_badge}</div>
+                  <div class="asset-cell">
+                    <span class="asset-name">{esc(asset)}</span>
+                    <span class="asset-price num">{esc(px)}</span>
+                  </div>
+                  <div class="bar-wrap">
+                    <div class="bar-fill {bar_cls}" style="width: {bar_pct:.1f}%;"></div>
+                  </div>
+                  <div class="vol-cell num right">{esc(vol_str)}</div>
+                  <div class="right"><span class="pill {t} num">{esc(format_pct(pct, 2))}</span></div>
+                </div>
+                """
+            )
+        watch_block = "\n".join(watch_rows)
+        total_alt_vol = sum(float(a.get("quoteVolume") or 0.0) for a in alt_watchlist)
+        alt_footer = (
+            f'<div class="ref-strip">'
+            f'<span>Filter: Active Altcoin Spot Pairs &gt; $10M 24h Vol</span>'
+            f'<span class="num">Combined Vol <strong style="color:var(--ink);">{esc(format_compact_usd(total_alt_vol))}</strong></span>'
+            f'</div>'
         )
+    else:
+        watch_block = '<div class="empty-state">No high-liquidity altcoins above $10M 24h Spot volume</div>'
+        alt_footer = ""
 
-        # Pair title
-        ax.text(
-            cx + 0.033,
-            cy + card_h - 0.050,
-            f"{asset}",
-            color=TEXT_PRIMARY,
-            fontsize=19,
-            fontweight="bold",
-            va="center",
-            ha="left",
-            zorder=5,
-        )
-        ax.text(
-            cx + 0.033 + (0.0155 * len(asset) + 0.012),
-            cy + card_h - 0.052,
-            "/ USDT",
-            color=TEXT_SECONDARY,
-            fontsize=11.5,
-            va="center",
-            ha="left",
-            zorder=5,
-        )
+    extra_css = """
+    .us-cols {
+      grid-template-columns: 40px 132px 1fr 86px 104px;
+      gap: 12px;
+    }
+    """
 
-        # 24h % Change Pill (top right of card)
-        pill_w = 0.105
-        pill_h = 0.048
-        draw_rounded_box(
-            ax,
-            cx + card_w - 0.022 - pill_w,
-            cy + card_h - 0.074,
-            pill_w,
-            pill_h,
-            facecolor=bg,
-            edgecolor="none",
-            rounding=0.010,
-            zorder=4,
-        )
-        ax.text(
-            cx + card_w - 0.022 - pill_w / 2,
-            cy + card_h - 0.050,
-            format_pct(pct, 2),
-            color=fg,
-            fontsize=13,
-            fontweight="bold",
-            va="center",
-            ha="center",
-            zorder=5,
-        )
+    body_html = f"""
+    <div class="grid-main wide-left">
+      <div class="col-stack">
+        {hero_html}
+        {majors_card_html}
+      </div>
+      <section class="card card-table">
+        <div class="card-head">
+          <div class="card-head-title">High-Liquidity Altcoin Watchlist</div>
+          <div class="card-head-meta">Pre-US Open · Ranked by 24h Spot Vol</div>
+        </div>
+        <div class="table-cols us-cols">
+          <div>#</div>
+          <div>Pair / Spot</div>
+          <div>Relative Liquidity</div>
+          <div class="right">24h Vol</div>
+          <div class="right">24h %</div>
+        </div>
+        <div class="table-body">
+          {watch_block}
+        </div>
+        {alt_footer}
+      </section>
+    </div>
+    """
 
-        # Large Rounded Spot Price
-        ax.text(
-            cx + 0.024,
-            cy + card_h - 0.155,
-            format_price(price),
-            color=TEXT_PRIMARY,
-            fontsize=31,
-            fontweight="bold",
-            va="center",
-            ha="left",
-            zorder=5,
-        )
+    return wrap_html(
+        title="US Session Watchlist · Liquidity Focus",
+        subtitle="BTC Benchmark, Major Anchors & High-Liquidity Altcoins Ahead of US Open",
+        timestamp_utc=timestamp_utc,
+        session_tag="20:30 US WATCHLIST",
+        body_html=body_html,
+        extra_css=extra_css,
+    )
 
-        # Inner stats strip (bottom half of card)
-        stats_y = cy + 0.024
-        stats_h = 0.112
-        draw_rounded_box(
-            ax,
-            cx + 0.018,
-            stats_y,
-            card_w - 0.036,
-            stats_h,
-            facecolor=INNER_CARD_COLOR,
-            edgecolor="#242930",
-            linewidth=0.8,
-            rounding=0.012,
-            zorder=3,
-        )
 
-        # 3 clean stat columns inside the strip
-        col_xs = [cx + 0.034, cx + 0.180, cx + 0.315]
-        # Dividers between stat columns
-        ax.plot([cx + 0.162, cx + 0.162], [stats_y + 0.020, stats_y + stats_h - 0.020], color=BORDER_COLOR, linewidth=0.8, zorder=4)
-        ax.plot([cx + 0.298, cx + 0.298], [stats_y + 0.020, stats_y + stats_h - 0.020], color=BORDER_COLOR, linewidth=0.8, zorder=4)
-
-        # Col 1: 24h Spot Vol
-        ax.text(col_xs[0], stats_y + 0.078, "24H SPOT VOL", color=TEXT_SECONDARY, fontsize=8.5, fontweight="bold", va="center", ha="left", zorder=5)
-        ax.text(col_xs[0], stats_y + 0.036, format_compact_usd(spot_vol), color=TEXT_PRIMARY, fontsize=13.5, fontweight="bold", va="center", ha="left", zorder=5)
-
-        # Col 2: Perp OI
-        ax.text(col_xs[1], stats_y + 0.078, "PERP OI", color=TEXT_SECONDARY, fontsize=8.5, fontweight="bold", va="center", ha="left", zorder=5)
-        ax.text(col_xs[1], stats_y + 0.036, format_compact_usd(perp_oi), color=TEXT_PRIMARY, fontsize=13.5, fontweight="bold", va="center", ha="left", zorder=5)
-
-        # Col 3: Funding 8h-eq
-        f_fg, _ = pct_colors(fund_8h)
-        if fund_8h is not None and abs(float(fund_8h)) < 0.005:
-            f_fg = TEXT_PRIMARY
-        ax.text(col_xs[2], stats_y + 0.078, "FUNDING (8H-EQ)", color=TEXT_SECONDARY, fontsize=8.5, fontweight="bold", va="center", ha="left", zorder=5)
-        ax.text(col_xs[2], stats_y + 0.036, format_pct(fund_8h, 3), color=f_fg, fontsize=12.5, fontweight="bold", va="center", ha="left", zorder=5)
-
-    save_figure(fig, output_path)
+def render_charts(charts: list[tuple[str, str, str]]) -> None:
+    """Render a list of (name, output_path, html_content) at 2x Retina via Playwright."""
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            context = browser.new_context(
+                viewport={"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
+                device_scale_factor=DEVICE_SCALE_FACTOR,
+                offline=True,
+                service_workers="block",
+                reduced_motion="reduce",
+            )
+            page = context.new_page()
+            for name, out_path, html_doc in charts:
+                page.set_content(html_doc, wait_until="load")
+                page.evaluate("() => document.fonts ? document.fonts.ready : Promise.resolve()")
+                png_bytes = page.screenshot(
+                    type="png",
+                    clip={
+                        "x": 0,
+                        "y": 0,
+                        "width": VIEWPORT_WIDTH,
+                        "height": VIEWPORT_HEIGHT,
+                    },
+                    animations="disabled",
+                )
+                width, height = struct.unpack(">II", png_bytes[16:24])
+                if (width, height) != EXPECTED_PIXELS:
+                    raise RuntimeError(
+                        f"Unexpected PNG dimensions for {name}: got {width}x{height}, "
+                        f"expected {EXPECTED_PIXELS[0]}x{EXPECTED_PIXELS[1]}"
+                    )
+                with open(out_path, "wb") as fh:
+                    fh.write(png_bytes)
+                print(
+                    f"[SUCCESS] Generated {name}: {out_path} "
+                    f"({width}x{height}px, {len(png_bytes):,} bytes)"
+                )
+        finally:
+            browser.close()
 
 
 def main() -> None:
@@ -948,16 +1521,25 @@ def main() -> None:
 
     os.makedirs(data_dir, exist_ok=True)
 
-    outputs = [
-        ("daily_close", os.path.join(data_dir, "chart_daily_close.png"), generate_daily_close_chart),
-        ("futures_pulse", os.path.join(data_dir, "chart_futures_pulse.png"), generate_futures_pulse_chart),
-        ("us_watchlist", os.path.join(data_dir, "chart_us_watchlist.png"), generate_us_watchlist_chart),
+    charts = [
+        (
+            "daily_close",
+            os.path.join(data_dir, "chart_daily_close.png"),
+            build_daily_close_html(data),
+        ),
+        (
+            "futures_pulse",
+            os.path.join(data_dir, "chart_futures_pulse.png"),
+            build_futures_pulse_html(data),
+        ),
+        (
+            "us_watchlist",
+            os.path.join(data_dir, "chart_us_watchlist.png"),
+            build_us_watchlist_html(data),
+        ),
     ]
 
-    for name, out_path, fn in outputs:
-        fn(data, out_path)
-        size_bytes = os.path.getsize(out_path)
-        print(f"[SUCCESS] Generated {name}: {out_path} ({size_bytes:,} bytes)")
+    render_charts(charts)
 
 
 if __name__ == "__main__":

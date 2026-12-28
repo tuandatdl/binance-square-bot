@@ -1,0 +1,154 @@
+<style data-viewer-features>
+[data-tip] { position: relative; }
+[data-tip] .tooltip {
+  position: absolute;
+  bottom: 100%;
+  left: 50%;
+  transform: translateX(-50%) translateY(-4px);
+  padding: 8px 12px;
+  background: var(--elevated);
+  border: 1px solid color-mix(in srgb, var(--accent-1) 40%, transparent);
+  border-radius: 4px;
+  color: var(--text-primary);
+  font: 400 12px/1.3 var(--font-body, sans-serif);
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s, transform 0.15s;
+  z-index: 100;
+}
+[data-tip]:is(:hover, :focus-within) .tooltip {
+  opacity: 1;
+  transform: translateX(-50%) translateY(-8px);
+}
+
+html.vf-ready .section[data-reveal],
+html.vf-ready .bento-card[data-reveal] {
+  opacity: 0;
+  transform: translateY(20px);
+  transition: opacity 0.5s ease, transform 0.5s ease;
+}
+html.vf-ready .section[data-reveal].visible,
+html.vf-ready .bento-card[data-reveal].visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.expandable .section-header {
+  cursor: pointer;
+  user-select: none;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.expandable .expand-indicator i {
+  color: var(--accent-1);
+  transition: transform 0.2s ease;
+}
+.expandable[data-expanded="false"] .expand-indicator i { transform: rotate(-90deg); }
+.expandable .section-body {
+  max-height: none;
+  overflow: visible;
+  transition: max-height 0.3s ease, opacity 0.2s ease;
+  opacity: 1;
+}
+.expandable[data-expanded="false"] .section-body {
+  display: none;
+  opacity: 0;
+}
+.expandable .section-header:focus-visible, [data-tip]:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: 3px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .expandable *, .section, .bento-card, [data-tip] .tooltip { transition: none !important; }
+}
+</style>
+<script data-viewer-features>
+(function () {
+  // Reveal styles only apply once this script runs, so content is never
+  // left invisible if scripting is blocked.
+  const motion = !matchMedia('(prefers-reduced-motion: reduce)').matches &&
+    typeof IntersectionObserver === 'function';
+  if (motion) document.documentElement.classList.add('vf-ready');
+
+  const animateCounter = (el) => {
+    if (el.children.length || el.isContentEditable) return;
+    const finalText = el.textContent;
+    const match = finalText.match(/^(.*?)(\d[\d,]*(?:\.\d+)?)(.*)$/s);
+    if (!match) return;
+    const [, prefix, numeric, suffix] = match;
+    const target = parseFloat(numeric.replace(/,/g, ''));
+    const decimals = (numeric.split('.')[1] || '').length;
+    const fmt = new Intl.NumberFormat('en-US', {
+      minimumFractionDigits: decimals,
+      maximumFractionDigits: decimals,
+      useGrouping: numeric.includes(','),
+    });
+    el.dataset.aizFinal = finalText;
+    const duration = 1200;
+    const start = performance.now();
+    const step = (now) => {
+      if (!el.hasAttribute('data-aiz-final')) return;
+      const p = Math.min(1, (now - start) / duration);
+      if (p >= 1) { el.textContent = finalText; delete el.dataset.aizFinal; return; }
+      el.textContent = prefix + fmt.format(target * (1 - Math.pow(1 - p, 3))) + suffix;
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  };
+
+  window.aizFinishCounters = () => {
+    document.querySelectorAll('[data-aiz-final]').forEach(el => {
+      el.textContent = el.dataset.aizFinal;
+      delete el.dataset.aizFinal;
+    });
+  };
+  if (motion) {
+    const counters = new IntersectionObserver(entries => {
+      for (const {target, isIntersecting} of entries) {
+        if (!isIntersecting) continue;
+        counters.unobserve(target);
+        if (!target.dataset.counted) {
+          target.dataset.counted = '1';
+          animateCounter(target);
+        }
+      }
+    });
+    document.querySelectorAll('[data-counter-to]').forEach(el => counters.observe(el));
+    const reveals = new IntersectionObserver(entries => {
+      for (const {target, isIntersecting} of entries) {
+        if (!isIntersecting) continue;
+        target.classList.add('visible');
+        reveals.unobserve(target);
+      }
+    });
+    document.querySelectorAll('.section, .bento-card').forEach(el => {
+      el.setAttribute('data-reveal', '');
+      reveals.observe(el);
+    });
+  }
+  document.querySelectorAll('[data-tip]').forEach(el => {
+    if (el.tabIndex < 0) el.tabIndex = 0;
+  });
+  document.querySelectorAll('.expandable .section-header').forEach(header => {
+    const box = header.closest('.expandable');
+    const sync = () => header.setAttribute('aria-expanded', String(box.dataset.expanded !== 'false'));
+    sync();
+    if (header.tagName !== 'BUTTON') {
+      header.tabIndex = 0;
+      header.setAttribute('role','button');
+      header.addEventListener('keydown', event => {
+        if (event.target !== header || !['Enter',' '].includes(event.key)) return;
+        event.preventDefault();
+        header.click();
+      });
+    }
+    header.addEventListener('click', event => {
+      if (event.target.isContentEditable) return;
+      box.dataset.expanded = box.dataset.expanded === 'false' ? 'true' : 'false';
+      sync();
+    });
+  });
+})();
+</script>

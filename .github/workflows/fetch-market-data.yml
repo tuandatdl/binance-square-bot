@@ -31,17 +31,34 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-matplotlib-py311
+          key: ${{ runner.os }}-pip-playwright-py311
           restore-keys: |
             ${{ runner.os }}-pip-
 
-      - name: Install chart dependencies
-        run: pip install matplotlib
+      - name: Install Playwright Python package
+        run: pip install playwright
+
+      - name: Detect Playwright version
+        id: pw-ver
+        run: echo "version=$(python3 -c 'import importlib.metadata; print(importlib.metadata.version("playwright"))')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium browser
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-ms-playwright-chromium-${{ steps.pw-ver.outputs.version }}
+          restore-keys: |
+            ${{ runner.os }}-ms-playwright-chromium-
+
+      - name: Install Playwright Chromium and system dependencies
+        run: |
+          playwright install chromium
+          playwright install-deps chromium
 
       - name: Fetch market data snapshot
         run: python3 scripts/fetch_market_data.py
 
-      - name: Generate Dark Mode market charts
+      - name: Generate Minimal Swiss Card market charts (2x Retina)
         run: python3 scripts/generate_chart.py
 
       - name: Commit and push updated snapshot and charts
