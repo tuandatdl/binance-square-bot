@@ -1066,7 +1066,7 @@ def build_daily_close_html(data: dict) -> str:
         title="Daily Close · 24h Spot Overview",
         subtitle="Top High-Volume Altcoin Spot Movers (>$10M) & BTC Benchmark",
         timestamp_utc=timestamp_utc,
-        session_tag="07:30 DAILY CLOSE",
+        session_tag="DAILY CLOSE",
         body_html=body_html,
         extra_css=extra_css,
     )
@@ -1262,7 +1262,7 @@ def build_futures_pulse_html(data: dict) -> str:
         title="Futures Pulse · Market Perp Funding",
         subtitle="Top Skewed Perpetual Funding Rates (8h-Equivalent) & Perp Open Interest",
         timestamp_utc=timestamp_utc,
-        session_tag="14:30 FUTURES PULSE",
+        session_tag="FUTURES PULSE",
         body_html=body_html,
         extra_css=extra_css,
     )
@@ -1455,7 +1455,7 @@ def build_us_watchlist_html(data: dict) -> str:
         title="US Session Watchlist · Liquidity Focus",
         subtitle="BTC Benchmark, Major Anchors & High-Liquidity Altcoins Ahead of US Open",
         timestamp_utc=timestamp_utc,
-        session_tag="20:30 US WATCHLIST",
+        session_tag="US WATCHLIST",
         body_html=body_html,
         extra_css=extra_css,
     )
