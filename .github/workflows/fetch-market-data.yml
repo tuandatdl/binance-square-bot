@@ -2,8 +2,10 @@ name: Fetch Market Data Snapshot
 
 on:
   schedule:
-    # 06:50, 13:50, 19:50 Asia/Ho_Chi_Minh (UTC+7) — 40 minutes before Antigravity triggers
-    - cron: '50 23,6,12 * * *'
+    # Two off-peak odd-minute backup schedules (06:17/06:43, 13:17/13:43, 19:17/19:43 Asia/Ho_Chi_Minh, UTC+7)
+    # Avoids top-of-hour/:20/:30/:50 congestion and ensures fresh data even if GitHub drops one run
+    - cron: '17 23,6,12 * * *'
+    - cron: '43 23,6,12 * * *'
   workflow_dispatch:
 
 permissions:
