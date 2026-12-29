@@ -8,7 +8,7 @@ Mọi agent, trợ lý AI và tác vụ tự động hoá hoạt động trong r
 
 Hệ thống vận hành theo mô hình **3 tầng độc lập** để vừa đảm bảo tự động hoàn toàn, vừa không vượt quyền mạng hoặc vượt rào kiểm duyệt:
 1. **Tầng 1 — GitHub Actions #1 (`.github/workflows/fetch-market-data.yml`)**: Chạy theo lịch (`06:17/06:43`, `13:17/13:43`, `19:17/19:43` giờ VN — 2 lịch phút lẻ dự phòng) để thu thập dữ liệu giá/funding công khai vào `data/latest_market_data.json` và xuất 3 ảnh biểu đồ **Minimal Swiss Card** 2x Retina (`data/chart_*.png`), sau đó push lên nhánh `main`.
-2. **Tầng 2 — Antigravity Scheduled Tasks (`07:30`, `14:30`, `20:30` giờ VN — Offline Draft Only)**: Chạy hoàn toàn cục bộ trên repo, **KHÔNG** gọi API bên ngoài và **KHÔNG** tự đăng bài. Chỉ đọc `data/latest_market_data.json` (độ tươi ≤ 120 phút), soạn bản nháp đúng chuẩn văn phong Discover & công thức `1 Major + 2 Altcoin`, ghép ảnh `.png`, kiểm duyệt lần 1 bằng `scripts/compliance_check.py` và push cặp `.md` + `.png` vào `queue/pending/` trên nhánh `main`.
+2. **Tầng 2 — Antigravity Scheduled Tasks (`07:30`, `14:30`, `20:30` giờ VN — Offline Draft Only)**: Chạy hoàn toàn cục bộ trên repo, **KHÔNG** gọi API bên ngoài và **KHÔNG** tự đăng bài. Luôn chạy `git pull --rebase origin main` trước khi đọc `data/latest_market_data.json` (độ tươi ≤ 120 phút), soạn bản nháp đúng chuẩn văn phong Discover & công thức `1 Major + 2 Altcoin`, ghép ảnh `.png`, kiểm duyệt lần 1 bằng `scripts/compliance_check.py` và push cặp `.md` + `.png` vào `queue/pending/` trên nhánh `main` bằng `bash scripts/push_pending.sh`.
 3. **Tầng 3 — GitHub Actions #2 (`.github/workflows/auto-publish.yml`)**: Tự động kích hoạt khi có file `.md` mới được push vào `queue/pending/` trên `main` (hoặc chạy tay qua `workflow_dispatch`). Kiểm tra khóa trần an toàn (**tối đa 3 bài/ngày** theo giờ VN), xử lý tối đa **1 file mới nhất mỗi lượt**, chạy **kiểm duyệt lần 2** bằng `scripts/compliance_check.py`, gọi `post-image.mjs` (nếu có `.png` đi kèm) hoặc `post-text.mjs` bằng secret `BINANCE_SQUARE_OPENAPI_KEY`, rồi di chuyển `.md` + `.png` sang `queue/published/` kèm metadata và push lại lên `main` với `[skip ci]` để chặn vòng lặp vô hạn. Nếu gặp lỗi API hoặc thiếu secret, file được giữ nguyên trong `queue/pending/` để xử lý thủ công.
 
 ---
@@ -17,7 +17,7 @@ Hệ thống vận hành theo mô hình **3 tầng độc lập** để vừa đ
 
 - Các tác vụ Tự động hoá của Antigravity (Scheduled Tasks / Cron / Automations) **TUYỆT ĐỐI KHÔNG** được gọi skill `square-post`, không được chạy bất kỳ lệnh `post-*.mjs` nào, và không được gọi trực tiếp bất kỳ API đăng bài nào lên Binance Square.
 - Mọi tác vụ định kỳ của Antigravity **chỉ được phép dừng lại** ở bước:
-  1. **KHÔNG** gọi mạng bằng `scripts/fetch_market_data.py` trong Scheduled Task (dữ liệu công khai và 3 ảnh biểu đồ Minimal Swiss Card đã được GitHub Actions `.github/workflows/fetch-market-data.yml` cập nhật định kỳ vào `data/latest_market_data.json` và `data/chart_*.png`). Thay vào đó, đọc trực tiếp `data/latest_market_data.json` đã có sẵn trong repo và kiểm tra trường `timestamp_utc`: nếu file không tồn tại, lỗi định dạng/thiếu `timestamp_utc`, hoặc dữ liệu cũ hơn **120 phút** (2 giờ) so với thời điểm hiện tại, phải ghi log vào `logs/` và dừng ngay, tuyệt đối không bịa số liệu.
+  1. **Đồng bộ nhánh `main` trước khi đọc snapshot**: Chạy `git pull --rebase origin main` làm thao tác **ĐẦU TIÊN** trước khi đọc `data/latest_market_data.json` để không bao giờ đọc nhầm snapshot cũ trên VM. **KHÔNG** gọi mạng bằng `scripts/fetch_market_data.py` trong Scheduled Task (dữ liệu công khai và 3 ảnh biểu đồ Minimal Swiss Card đã được GitHub Actions `.github/workflows/fetch-market-data.yml` cập nhật định kỳ vào `data/latest_market_data.json` và `data/chart_*.png`). Sau khi pull, đọc trực tiếp `data/latest_market_data.json` đã có sẵn trong repo và kiểm tra trường `timestamp_utc`: nếu file không tồn tại, lỗi định dạng/thiếu `timestamp_utc`, hoặc dữ liệu cũ hơn **120 phút** (2 giờ) so với thời điểm hiện tại, phải ghi log vào `logs/` và dừng ngay, tuyệt đối không bịa số liệu.
   2. Soạn bản nháp theo đúng chuẩn văn phong & minh bạch nguồn ở Mục 2 dựa trên `data/latest_market_data.json`, lưu vào `queue/pending/YYYY-MM-DD_HHMM_<slot>.md`, đồng thời sao chép ảnh biểu đồ tương ứng sang `queue/pending/YYYY-MM-DD_HHMM_<slot>.png`:
      - Khung `07:30`: `data/chart_daily_close.png` → `queue/pending/YYYY-MM-DD_0730_daily_close.png`
      - Khung `14:30`: `data/chart_futures_pulse.png` → `queue/pending/YYYY-MM-DD_1430_futures_pulse.png`
@@ -25,7 +25,7 @@ Hệ thống vận hành theo mô hình **3 tầng độc lập** để vừa đ
   3. Kiểm duyệt lần 1 bằng `python3 scripts/compliance_check.py <đường_dẫn_file_md>` cho đến khi đạt `RESULT: PASS`.
   4. Đồng bộ cả file nháp `.md` lẫn ảnh `.png` trong hàng đợi lên repo Private bằng lệnh:
      ```bash
-     git add queue/pending/ && git commit -m "draft: <tên_file>" && git push
+     git add queue/pending/ && git commit -m "draft: <tên_file>" && bash scripts/push_pending.sh
      ```
      (Chỉ stage `queue/pending/`, không commit log hay file tạm; hành động push lên `main` sẽ tự kích hoạt Tầng 3 `.github/workflows/auto-publish.yml` kiểm duyệt lần 2 và xuất bản.)
   5. Dừng lại và báo cáo đường dẫn cả file `.md` lẫn `.png` trong `queue/pending/`.
@@ -37,6 +37,7 @@ Hệ thống vận hành theo mô hình **3 tầng độc lập** để vừa đ
      - Đặt `$cashtag` chính ngay trong **8 từ đầu tiên**.
      - Nêu thẳng **điểm tương phản hoặc bất thường** sắc nhất từ dữ liệu (ví dụ: `$BTC` đứng yên nhưng 2 altcoin hút thanh khoản mạnh, hoặc `market perp funding` âm sâu bất thường so với `$BTC`).
      - **TUYỆT ĐỐI KHÔNG** mở bài kiểu bản tin khô như `"$BTC closed the daily session flat around..."` hay tường thuật lại giá đóng cửa một cách đều đều.
+     - **KHÔNG lặp lại cùng 1 mẫu câu mở đầu** giữa các bài gần nhau (như cấu trúc `yet ... ripped`); phải biến hóa cấu trúc hook tự nhiên theo từng phiên.
   2. **Phần thân — Ngắn gọn, dễ lướt trên mobile (tối đa 2–3 đoạn siêu ngắn, tổng bài ~450–900 ký tự)**:
      - **Không đọc lại toàn bộ bảng số liệu** (mọi số liệu chi tiết đã hiển thị trên ảnh Minimal Swiss Card). Chỉ chọn **2–3 con số đắt nhất** để làm sắc câu chuyện.
      - Bắt buộc có **1 câu giải mã cơ chế/dòng tiền khách quan** (ví dụ: thanh khoản spot đang xoay vòng sang mid-cap khi trụ lớn đi ngang, hay vị thế short đang bị nén chặt trên nhóm perp vốn hóa nhỏ) — giọng điệu trung lập, tuyệt đối không kêu gọi mua/bán.
@@ -54,6 +55,7 @@ Hệ thống vận hành theo mô hình **3 tầng độc lập** để vừa đ
   - **Công thức phân phối bắt buộc (`1 Major + 2 Altcoin đang nóng` — luôn đủ đúng 3 `$cashtag`)**:
     - Mọi bài nháp ở cả 3 khung giờ **BẮT BUỘC** có **đúng 3 `$cashtag` duy nhất** theo tỷ lệ **1 Major (`$BTC`/`$ETH`/`$SOL`/`$BNB`) + 2 Altcoin** (trong đó ít nhất 1 thẻ là altcoin ngoài nhóm Major) để tối ưu độ phủ Discover và tránh trôi feed.
     - Tập trung vào 1 câu chuyện / điểm tương phản sắc nhất xoay quanh đúng 3 đồng coin này, không điểm danh dàn trải 5 coin. Không trùng bộ 3 `$cashtag` với bất kỳ bài nào trong `queue/pending/` hoặc `queue/published/` trong 12 giờ gần nhất.
+    - **Quy tắc chống lặp altcoin & mẫu câu mở đầu**: Không chọn lại cùng 1 mã altcoin làm tâm điểm ở 2 bài liên tiếp trong vòng 24 giờ (trừ khi toàn thị trường không có mã khác `>$10M` vol), và không lặp lại cùng 1 mẫu câu mở đầu (như `yet ... ripped`) giữa các bài gần nhau.
 - **Minh bạch nguồn dữ liệu nhưng không quảng bá sàn đối thủ**:
   - Số liệu giá và khối lượng lấy từ `spot_source` có thể ghi gọn là **Binance Spot** (tối đa 1 lần trong bài, không lặp lại máy móc ở mỗi dòng).
   - Số liệu Funding Rate / Open Interest lấy từ `futures_source` ngoài Binance gọi ngắn gọn, trung lập là **`market perp funding`** / **`perp OI`** (tối đa 1 lần cho cụm `market perp funding`) — tuyệt đối **không gọi nhầm là Binance Futures** và **không nhắc tên quảng bá sàn đối thủ** (áp dụng cho cả văn bản lẫn ảnh biểu đồ).
