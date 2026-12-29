@@ -1,0 +1,23 @@
+{
+  "date_utc": "2026-12-29",
+  "daily_count": 1,
+  "last_post_utc": "2026-12-29T09:26:47Z",
+  "coin_cooldowns": {
+    "MEME": "2026-12-29T09:26:47Z"
+  },
+  "history": [
+    {
+      "published_at_utc": "2026-12-29T09:26:47Z",
+      "coin": "MEME",
+      "mode": "perp_funding",
+      "cashtags": [
+        "$MEME",
+        "$BTC",
+        "$RUNE"
+      ],
+      "post_id": "404050769136668",
+      "post_url": "https://app.binance.com/uni-qr/cpos/404050769136668?r=EX4D3A92&l=vi",
+      "archive_file": "queue/published/anomaly_2026-12-29_1626_meme.md"
+    }
+  ]
+}
