@@ -296,9 +296,17 @@ def collect_market_briefing() -> dict[str, Any]:
         price = to_float(item.get("lastPrice"))
         pct_24h = to_float(item.get("priceChangePercent"))
         quote_vol = to_float(item.get("quoteVolume"))
+        trade_count = int(item.get("count") or 0)
         high_24h = to_float(item.get("highPrice"))
         low_24h = to_float(item.get("lowPrice"))
-        if price is None or pct_24h is None or quote_vol is None:
+        if (
+            price is None
+            or pct_24h is None
+            or quote_vol is None
+            or price <= 0.0
+            or quote_vol <= 0.0
+            or trade_count <= 0
+        ):
             continue
 
         perp = hl_perps.get(base)
@@ -336,25 +344,26 @@ def collect_market_briefing() -> dict[str, Any]:
         reverse=True,
     )
 
+    # Strictly keep only Perp coins that have an active TRADING <BASE>USDT pair on Binance Spot
     funding_alts: list[dict[str, Any]] = []
     for asset, perp in hl_perps.items():
-        if not is_valid_altcoin(asset):
+        if not is_valid_altcoin(asset) or asset not in spot_map:
             continue
         oi = perp.get("openInterestUsd")
         f8 = perp.get("fundingRate8hEquivPercent")
         if oi is None or f8 is None or float(oi) < PERP_MIN_OI_USD:
             continue
-        sp = spot_map.get(asset)
+        sp = spot_map[asset]
         funding_alts.append(
             {
                 "base": asset,
-                "symbol": sp["symbol"] if sp else f"{asset}-PERP",
-                "has_spot": bool(sp),
-                "price": sp["price"] if sp else perp.get("markPrice"),
-                "change_24h_pct": sp["change_24h_pct"] if sp else None,
-                "quote_vol_24h": sp["quote_vol_24h"] if sp else None,
-                "high_24h": sp["high_24h"] if sp else None,
-                "low_24h": sp["low_24h"] if sp else None,
+                "symbol": sp["symbol"],
+                "has_spot": True,
+                "price": sp["price"],
+                "change_24h_pct": sp["change_24h_pct"],
+                "quote_vol_24h": sp["quote_vol_24h"],
+                "high_24h": sp["high_24h"],
+                "low_24h": sp["low_24h"],
                 "funding_1h_pct": perp.get("lastFundingRatePercent"),
                 "funding_8h_eq_pct": float(f8),
                 "open_interest_usd": float(oi),

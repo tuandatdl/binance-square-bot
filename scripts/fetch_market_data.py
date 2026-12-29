@@ -323,9 +323,21 @@ def build_market_snapshot(spot_24hr, hl_payload) -> dict:
     spot_candidates.sort(key=lambda x: abs(x["priceChangePercent"]), reverse=True)
     top_spot_movers = spot_candidates[:5]
 
-    # 3. Top 5 Futures pairs with highest abs(lastFundingRate)
+    # Active TRADING Binance Spot USDT base assets (strictly excludes coins not listed on Binance Spot like MNT)
+    active_binance_spot_bases = {
+        sym[:-4]
+        for sym, item in spot_map.items()
+        if sym.endswith("USDT")
+        and (to_float(item.get("lastPrice"), 0.0) or 0.0) > 0.0
+        and (to_float(item.get("quoteVolume"), 0.0) or 0.0) > 0.0
+        and int(item.get("count") or 0) > 0
+    }
+
+    # 3. Top 5 Futures pairs with highest abs(lastFundingRate) — strictly listed & TRADING on Binance Spot
     funding_candidates = [
-        item for item in hl_perps.values() if item["quoteVolume"] > 0
+        item
+        for item in hl_perps.values()
+        if item["quoteVolume"] > 0 and item.get("asset") in active_binance_spot_bases
     ]
     funding_candidates.sort(
         key=lambda x: abs(x["lastFundingRatePercent"]), reverse=True

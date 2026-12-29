@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
-"""Tier 4: Anomaly Radar v3 — Pro Intraday Volatility, Orderflow & Perp Funding Detector.
+"""Tier 4: Anomaly Radar v3.1 — Hardened Intraday Volatility, Orderflow & Perp Funding Detector.
 
 100% free pure-Python scanner (no paid LLM APIs):
-  - Scans Binance Spot 24h + 1h klines (data-api.binance.vision) and Hyperliquid
-    Perpetual Funding/OI (api.hyperliquid.xyz).
-  - Enriches triggered candidates with Spot Orderflow (taker buy %, vol spike,
-    7d high breakout), rolling 48h OI deltas (data/market_history.json),
-    objective regime classification (orderflow_engine.py), and free Macro/On-chain
-    context (macro_onchain.py: Fear & Greed, Stablecoin 7d flow, DEX volume).
-  - Triggers ONLY on real anomalies:
-      * Spot 1h move: |1h_change_pct| >= 6.0% AND 24h_vol >= $15M; OR
-      * Perp funding extreme: |funding_8h_eq_pct| >= 0.50% AND perp_oi >= $1M.
-  - Anti-spam locks (data/anomaly_state.json + queue/published/):
-      * Max 2 Anomaly posts per UTC day
-      * Min 90 minutes spacing since the latest published post (any tier)
-      * 24-hour cooldown per lead coin
+  - Strictly filters 100% of candidates (lead, peer, chart table) to assets with
+    an actively TRADING <BASE>USDT pair on Binance Spot (data-api.binance.vision).
+    Assets not listed on Binance Spot (e.g., MNT) are completely excluded.
+  - Scans Spot 24h + 24x 1h klines (deriving 1h change %, vol_spike_ratio, taker
+    buy %) and Hyperliquid Perpetual Funding/OI (api.hyperliquid.xyz).
+  - Hardened thresholds (triggers ONLY on genuine high-conviction events):
+      * Spot 1h breakout (priority #1):
+        |1h_change_pct| >= 7.0% AND vol_spike_ratio >= 1.8 AND 24h_vol >= $20M
+      * Perp funding extreme (max 1/day UTC):
+        |funding_8h_eq_pct| >= 1.50% AND (perp_oi >= $2M OR spot_24h_vol >= $10M)
+  - Hardened anti-spam locks (data/anomaly_state.json + ALL queue/published/*.md):
+      * Max 2 Anomaly posts per UTC day (max 1 perp_funding/day UTC)
+      * Min 180 minutes (3 hours) spacing since the latest published post (any tier)
+      * 24-hour per-coin cooldown scanning BOTH anomaly_state.json AND all posts in
+        queue/published/ (fixed-slot 07:30/14:30/20:30 posts + anomaly posts)
       * 48-hour anti-repetition across 14 regime-aware copy templates
-  - Generates a 2400x1350px Minimal Swiss Card PNG (reusing generate_chart.py
-    including orderflow pills & macro strip), validates via compliance_check.py,
-    publishes via square-post/scripts/post-image.mjs, archives to
+  - Renders a 2400x1350px Minimal Swiss Card PNG with strictly descending ranking
+    (highlighting the lead coin in its true rank row without inverting the table),
+    validates via compliance_check.py, publishes via post-image.mjs, archives to
     queue/published/anomaly_YYYY-MM-DD_HHMM_<symbol>.{md,png}, updates
     data/anomaly_state.json, and notifies Telegram if configured.
 """
@@ -68,6 +70,7 @@ from generate_chart import (  # noqa: E402
 )
 from macro_onchain import fetch_macro_onchain  # noqa: E402
 from orderflow_engine import (  # noqa: E402
+    _analyze_1h_klines,
     build_asset_orderflow_block,
     fetch_spot_orderflow,
     load_market_history,
@@ -75,15 +78,18 @@ from orderflow_engine import (  # noqa: E402
 
 SPOT_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
 
-# Thresholds
-SPOT_MIN_24H_VOL_USD = 15_000_000.0
-SPOT_1H_MOVE_THRESHOLD_PCT = 6.0
-FUNDING_8H_THRESHOLD_PCT = 0.50
-PERP_MIN_OI_USD = 1_000_000.0
+# Hardened thresholds
+SPOT_MIN_24H_VOL_USD = 20_000_000.0
+SPOT_1H_MOVE_THRESHOLD_PCT = 7.0
+SPOT_MIN_VOL_SPIKE_RATIO = 1.8
+FUNDING_8H_THRESHOLD_PCT = 1.50
+PERP_MIN_OI_USD = 2_000_000.0
+PERP_ALT_SPOT_VOL_USD = 10_000_000.0
 
-# Anti-spam & template locks
+# Hardened anti-spam & template locks
 MAX_DAILY_ANOMALIES = 2
-MIN_SPACING_MINUTES = 90
+MAX_DAILY_FUNDING_ANOMALIES = 1
+MIN_SPACING_MINUTES = 180
 COIN_COOLDOWN_HOURS = 24
 DUPLICATE_CASHTAG_WINDOW_HOURS = 12
 TEMPLATE_COOLDOWN_HOURS = 48
@@ -207,8 +213,8 @@ def format_trader_pct(pct: float, decimals: int = 1) -> str:
 
 
 def fetch_1h_kline(symbol: str, now_ms: int) -> dict[str, Any] | None:
-    """Fetch last two 1h klines for a Binance Spot USDT symbol."""
-    url = f"{SPOT_KLINES_URL}?symbol={urllib.parse.quote(symbol)}&interval=1h&limit=2"
+    """Fetch 24x 1h klines for a Binance Spot USDT symbol to compute 1h change % and vol_spike_ratio."""
+    url = f"{SPOT_KLINES_URL}?symbol={urllib.parse.quote(symbol)}&interval=1h&limit=24"
     req = urllib.request.Request(
         url,
         headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
@@ -225,43 +231,17 @@ def fetch_1h_kline(symbol: str, now_ms: int) -> dict[str, Any] | None:
     if not isinstance(klines, list) or not klines:
         return None
 
-    def calc_pct(candle: list) -> tuple[float | None, float | None, int | None]:
-        if not isinstance(candle, list) or len(candle) < 5:
-            return None, None, None
-        open_ms = int(candle[0])
-        o = to_float(candle[1])
-        c = to_float(candle[4])
-        if o is None or c is None or o <= 0:
-            return None, None, open_ms
-        return round(((c - o) / o) * 100.0, 3), c, open_ms
-
-    live_pct, live_close, open_ms = calc_pct(klines[-1])
-    prev_pct, _, _ = calc_pct(klines[-2]) if len(klines) >= 2 else (None, None, None)
-    if live_pct is None:
+    metrics = _analyze_1h_klines(symbol, klines, now_ms)
+    if not metrics or metrics.get("change_1h_pct") is None:
         return None
-
-    candle_age_min = ((now_ms - open_ms) / 60_000.0) if open_ms else 60.0
-    if candle_age_min < 15.0 and prev_pct is not None and abs(prev_pct) > abs(live_pct):
-        selected_pct = prev_pct
-        candle_window = "closed 1h"
-    else:
-        selected_pct = live_pct
-        candle_window = "1h"
-
-    return {
-        "symbol": symbol,
-        "change_1h_pct": selected_pct,
-        "live_1h_pct": live_pct,
-        "prev_1h_pct": prev_pct,
-        "candle_window": candle_window,
-        "close": live_close,
-    }
+    return metrics
 
 
 def load_state(state_path: str, today_utc: str) -> dict[str, Any]:
     default_state = {
         "date_utc": today_utc,
         "daily_count": 0,
+        "daily_funding_count": 0,
         "last_post_utc": None,
         "coin_cooldowns": {},
         "template_history": [],
@@ -280,10 +260,23 @@ def load_state(state_path: str, today_utc: str) -> dict[str, Any]:
     if data.get("date_utc") != today_utc:
         data["date_utc"] = today_utc
         data["daily_count"] = 0
+        data["daily_funding_count"] = 0
     data.setdefault("last_post_utc", None)
     data.setdefault("coin_cooldowns", {})
     data.setdefault("template_history", [])
     data.setdefault("history", [])
+
+    # Derive daily_funding_count from today's history entries if missing or lower
+    hist_funding_today = sum(
+        1
+        for entry in (data.get("history") or [])
+        if isinstance(entry, dict)
+        and str(entry.get("published_at_utc") or "").startswith(today_utc)
+        and entry.get("mode") == "perp_funding"
+    )
+    data["daily_funding_count"] = max(
+        int(data.get("daily_funding_count") or 0), hist_funding_today
+    )
     return data
 
 
@@ -319,8 +312,40 @@ def select_template_id(
         idx = int(hashlib.sha256(seed_str.encode("utf-8")).hexdigest(), 16) % len(fresh)
         return fresh[idx]
 
-    # If all variants for this regime were used within 48h, pick least recently used
     return min(candidates, key=lambda tid: recent_used.get(tid, cutoff))
+
+
+def extract_lead_coins_from_post(text: str, filename: str = "") -> set[str]:
+    """Extract the primary/lead coin(s) from any published post (fixed-slot or anomaly).
+
+    Checks:
+      1. Anomaly filename slug (anomaly_YYYY-MM-DD_HHMM_<symbol>.md)
+      2. First non-major altcoin $cashtag appearing in the post body
+      3. Very first $cashtag on line 1 if it is not $BTC (e.g., $INIT, $ETH, $SOL)
+    """
+    leads: set[str] = set()
+    base_name = os.path.basename(filename)
+    if base_name.startswith("anomaly_") and base_name.endswith(".md"):
+        parts = base_name[:-3].split("_")
+        if len(parts) >= 4 and parts[-1].isalpha():
+            leads.add(parts[-1].upper())
+
+    body = text.split("\n---", 1)[0].strip()
+    if not body:
+        return leads
+
+    first_line = body.splitlines()[0] if body.splitlines() else body
+    first_line_tags = [t[1:] for t in CASHTAG_IN_TEXT_RE.findall(first_line)]
+    if first_line_tags and first_line_tags[0] != "BTC":
+        leads.add(first_line_tags[0])
+
+    all_tags = [t[1:] for t in CASHTAG_IN_TEXT_RE.findall(body)]
+    for sym in all_tags:
+        if sym not in MAJOR_BASES:
+            leads.add(sym)
+            break
+
+    return leads
 
 
 def get_file_publish_time(path: str) -> datetime.datetime | None:
@@ -358,15 +383,21 @@ def get_file_publish_time(path: str) -> datetime.datetime | None:
         return None
 
 
-def scan_published_context(now: datetime.datetime) -> dict[str, Any]:
-    published_dir = os.path.join(REPO_ROOT, "queue", "published")
-    pending_dir = os.path.join(REPO_ROOT, "queue", "pending")
+def scan_published_context(
+    now: datetime.datetime,
+    published_dir: str | None = None,
+    pending_dir: str | None = None,
+) -> dict[str, Any]:
+    """Scan queue/published/ and queue/pending/ for latest timestamp, 12h cashtag sets,
+    and ALL 24h lead coins (covering BOTH fixed-slot posts AND anomaly posts)."""
+    pub_dir = published_dir or os.path.join(REPO_ROOT, "queue", "published")
+    pend_dir = pending_dir or os.path.join(REPO_ROOT, "queue", "pending")
 
     latest_pub_dt: datetime.datetime | None = None
     recent_12h_tag_sets: list[set[str]] = []
-    recent_24h_anomaly_coins: set[str] = set()
+    recent_24h_published_coins: set[str] = set()
 
-    for qdir, is_published in ((published_dir, True), (pending_dir, False)):
+    for qdir, is_published in ((pub_dir, True), (pend_dir, False)):
         if not os.path.isdir(qdir):
             continue
         for entry in sorted(os.listdir(qdir)):
@@ -383,24 +414,29 @@ def scan_published_context(now: datetime.datetime) -> dict[str, Any]:
             age_hours = (
                 (now - pub_dt).total_seconds() / 3600.0 if pub_dt is not None else 999.0
             )
-            if age_hours <= DUPLICATE_CASHTAG_WINDOW_HOURS:
+            content = ""
+            if age_hours <= max(DUPLICATE_CASHTAG_WINDOW_HOURS, COIN_COOLDOWN_HOURS):
                 try:
                     with open(full_path, "r", encoding="utf-8") as fh:
-                        tags = set(CASHTAG_IN_TEXT_RE.findall(fh.read()))
-                    if tags:
-                        recent_12h_tag_sets.append(tags)
+                        content = fh.read()
                 except OSError:
-                    pass
+                    content = ""
 
-            if is_published and entry.startswith("anomaly_") and age_hours <= COIN_COOLDOWN_HOURS:
-                parts = entry[:-3].split("_")
-                if len(parts) >= 4:
-                    recent_24h_anomaly_coins.add(parts[-1].upper())
+            if content and age_hours <= DUPLICATE_CASHTAG_WINDOW_HOURS:
+                tags = set(CASHTAG_IN_TEXT_RE.findall(content))
+                if tags:
+                    recent_12h_tag_sets.append(tags)
+
+            # Enforce 24h cooldown across ALL published posts (07:30/14:30/20:30 + anomaly)
+            if is_published and age_hours <= COIN_COOLDOWN_HOURS:
+                recent_24h_published_coins.update(
+                    extract_lead_coins_from_post(content, entry)
+                )
 
     return {
         "latest_published_utc": latest_pub_dt,
         "recent_12h_tag_sets": recent_12h_tag_sets,
-        "recent_24h_anomaly_coins": recent_24h_anomaly_coins,
+        "recent_24h_published_coins": recent_24h_published_coins,
     }
 
 
@@ -408,9 +444,9 @@ def is_coin_in_cooldown(
     base: str,
     now: datetime.datetime,
     state: dict[str, Any],
-    recent_24h_anomaly_coins: set[str],
+    recent_24h_published_coins: set[str],
 ) -> bool:
-    if base in recent_24h_anomaly_coins:
+    if base in recent_24h_published_coins:
         return True
     raw_ts = (state.get("coin_cooldowns") or {}).get(base)
     ts = parse_iso_utc(raw_ts)
@@ -419,20 +455,9 @@ def is_coin_in_cooldown(
     return (now - ts).total_seconds() < COIN_COOLDOWN_HOURS * 3600
 
 
-def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
-    """Fetch live Binance Spot 24h + 1h klines and Hyperliquid Perps, and score anomalies."""
-    print(f"[INFO] Scanning Binance Spot 24h from {SPOT_24HR_URL} ...")
-    spot_24hr = request_json(SPOT_24HR_URL)
-    if not isinstance(spot_24hr, list):
-        print("[ERROR] Unexpected Binance Spot 24h payload.", file=sys.stderr)
-        sys.exit(1)
-
-    print(f"[INFO] Scanning Perpetual Futures from {HYPERLIQUID_INFO_URL} ...")
-    hl_payload = request_json(HYPERLIQUID_INFO_URL, payload={"type": "metaAndAssetCtxs"})
-    hl_perps = parse_hyperliquid_perps(hl_payload)
-
+def build_active_binance_spot_map(spot_24hr: list[Any]) -> dict[str, dict[str, Any]]:
+    """Return map of base -> Spot record ONLY for actively TRADING <BASE>USDT pairs on Binance Spot."""
     spot_map: dict[str, dict[str, Any]] = {}
-    eligible_spot_symbols: list[str] = []
     for item in spot_24hr:
         if not isinstance(item, dict):
             continue
@@ -443,7 +468,15 @@ def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
         price = to_float(item.get("lastPrice"))
         pct_24h = to_float(item.get("priceChangePercent"))
         quote_vol = to_float(item.get("quoteVolume"))
-        if price is None or pct_24h is None or quote_vol is None:
+        trade_count = int(item.get("count") or 0)
+        if (
+            price is None
+            or pct_24h is None
+            or quote_vol is None
+            or price <= 0.0
+            or quote_vol <= 0.0
+            or trade_count <= 0
+        ):
             continue
         spot_map[base] = {
             "base": base,
@@ -452,12 +485,33 @@ def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
             "change_24h_pct": pct_24h,
             "quote_vol_24h": round(quote_vol, 2),
         }
-        if is_valid_base(base) and quote_vol >= SPOT_MIN_24H_VOL_USD:
-            eligible_spot_symbols.append(symbol)
+    return spot_map
 
+
+def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
+    """Fetch live Binance Spot 24h + 24x 1h klines and Hyperliquid Perps,
+    strictly restricting all candidates to actively TRADING Binance Spot coins."""
+    print(f"[INFO] Scanning Binance Spot 24h from {SPOT_24HR_URL} ...")
+    spot_24hr = request_json(SPOT_24HR_URL)
+    if not isinstance(spot_24hr, list):
+        print("[ERROR] Unexpected Binance Spot 24h payload.", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"[INFO] Scanning Perpetual Futures from {HYPERLIQUID_INFO_URL} ...")
+    hl_payload = request_json(HYPERLIQUID_INFO_URL, payload={"type": "metaAndAssetCtxs"})
+    hl_perps = parse_hyperliquid_perps(hl_payload)
+
+    spot_map = build_active_binance_spot_map(spot_24hr)
+    binance_spot_symbols = set(spot_map.keys())
     if "BTC" not in spot_map:
         print("[ERROR] BTCUSDT missing from Binance Spot 24h response.", file=sys.stderr)
         sys.exit(1)
+
+    eligible_spot_symbols = [
+        sp["symbol"]
+        for base, sp in spot_map.items()
+        if is_valid_base(base) and sp["quote_vol_24h"] >= SPOT_MIN_24H_VOL_USD
+    ]
 
     btc_spot = spot_map["BTC"]
     btc_perp = hl_perps.get("BTC") or {}
@@ -471,7 +525,7 @@ def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
     }
 
     print(
-        f"[INFO] Fetching 1h klines for {len(eligible_spot_symbols)} Spot pairs "
+        f"[INFO] Fetching 24x 1h klines for {len(eligible_spot_symbols)} Spot pairs "
         f"(>= ${SPOT_MIN_24H_VOL_USD / 1e6:.0f}M 24h vol) ..."
     )
     now_ms = int(now.timestamp() * 1000)
@@ -486,7 +540,7 @@ def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
                 kline_results[res["symbol"][:-4]] = res
 
     print(
-        f"[INFO] Retrieved 1h klines for {len(kline_results)}/{len(eligible_spot_symbols)} pairs."
+        f"[INFO] Retrieved 1h kline orderflow for {len(kline_results)}/{len(eligible_spot_symbols)} pairs."
     )
 
     all_candidates: dict[str, dict[str, Any]] = {}
@@ -495,6 +549,11 @@ def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
         sp = spot_map[base]
         perp = hl_perps.get(base)
         change_1h = float(kinfo["change_1h_pct"])
+        vol_spike = (
+            float(kinfo["vol_spike_ratio"])
+            if kinfo.get("vol_spike_ratio") is not None
+            else None
+        )
         vol_24h = float(sp["quote_vol_24h"])
         funding_8h = (
             float(perp["fundingRate8hEquivPercent"])
@@ -514,26 +573,30 @@ def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
 
         spot_triggered = (
             abs(change_1h) >= SPOT_1H_MOVE_THRESHOLD_PCT
+            and vol_spike is not None
+            and vol_spike >= SPOT_MIN_VOL_SPIKE_RATIO
             and vol_24h >= SPOT_MIN_24H_VOL_USD
+        )
+        funding_liq_ok = (
+            (oi_usd is not None and oi_usd >= PERP_MIN_OI_USD)
+            or vol_24h >= PERP_ALT_SPOT_VOL_USD
         )
         funding_triggered = (
             funding_8h is not None
-            and oi_usd is not None
             and abs(funding_8h) >= FUNDING_8H_THRESHOLD_PCT
-            and oi_usd >= PERP_MIN_OI_USD
+            and funding_liq_ok
         )
 
         spot_score = abs(change_1h) / SPOT_1H_MOVE_THRESHOLD_PCT
         funding_score = (
             abs(funding_8h) / FUNDING_8H_THRESHOLD_PCT
-            if funding_8h is not None and oi_usd is not None and oi_usd >= PERP_MIN_OI_USD
+            if funding_8h is not None and funding_liq_ok
             else 0.0
         )
 
+        # Always prioritize spot_1h breakout when both trigger
         trigger_type = None
-        if spot_triggered and funding_triggered:
-            trigger_type = "spot_1h" if spot_score >= funding_score else "perp_funding"
-        elif spot_triggered:
+        if spot_triggered:
             trigger_type = "spot_1h"
         elif funding_triggered:
             trigger_type = "perp_funding"
@@ -543,7 +606,7 @@ def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
             "spot_symbol": sp["symbol"],
             "price": sp["price"],
             "change_1h_pct": change_1h,
-            "candle_window": kinfo["candle_window"],
+            "vol_spike_ratio": vol_spike,
             "change_24h_pct": sp["change_24h_pct"],
             "quote_vol_24h": vol_24h,
             "funding_1h_pct": funding_1h,
@@ -557,8 +620,9 @@ def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
             "severity_score": max(spot_score, funding_score),
         }
 
+    # Add Hyperliquid Perp candidates ONLY if actively TRADING on Binance Spot (e.g., excludes MNT)
     for asset, perp in hl_perps.items():
-        if not is_valid_base(asset):
+        if not is_valid_base(asset) or asset not in binance_spot_symbols:
             continue
         oi_usd = perp.get("openInterestUsd")
         funding_8h = perp.get("fundingRate8hEquivPercent")
@@ -567,20 +631,22 @@ def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
             continue
         oi_usd = float(oi_usd)
         funding_8h = float(funding_8h)
-        funding_triggered = (
-            abs(funding_8h) >= FUNDING_8H_THRESHOLD_PCT and oi_usd >= PERP_MIN_OI_USD
-        )
         if asset in all_candidates:
             continue
-        sp = spot_map.get(asset)
+        sp = spot_map[asset]
+        vol_24h = float(sp["quote_vol_24h"])
+        funding_liq_ok = oi_usd >= PERP_MIN_OI_USD or vol_24h >= PERP_ALT_SPOT_VOL_USD
+        funding_triggered = (
+            abs(funding_8h) >= FUNDING_8H_THRESHOLD_PCT and funding_liq_ok
+        )
         all_candidates[asset] = {
             "base": asset,
-            "spot_symbol": sp["symbol"] if sp else None,
-            "price": sp["price"] if sp else perp.get("markPrice"),
+            "spot_symbol": sp["symbol"],
+            "price": sp["price"],
             "change_1h_pct": None,
-            "candle_window": None,
-            "change_24h_pct": sp["change_24h_pct"] if sp else None,
-            "quote_vol_24h": sp["quote_vol_24h"] if sp else None,
+            "vol_spike_ratio": None,
+            "change_24h_pct": sp["change_24h_pct"],
+            "quote_vol_24h": vol_24h,
             "funding_1h_pct": float(funding_1h) if funding_1h is not None else None,
             "funding_8h_eq_pct": funding_8h,
             "open_interest_usd": oi_usd,
@@ -590,9 +656,7 @@ def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
             "triggered": funding_triggered,
             "trigger_type": "perp_funding" if funding_triggered else None,
             "severity_score": (
-                abs(funding_8h) / FUNDING_8H_THRESHOLD_PCT
-                if oi_usd >= PERP_MIN_OI_USD
-                else 0.0
+                abs(funding_8h) / FUNDING_8H_THRESHOLD_PCT if funding_liq_ok else 0.0
             ),
         }
 
@@ -613,16 +677,21 @@ def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
             c
             for c in all_candidates.values()
             if c["funding_8h_eq_pct"] is not None
-            and (c["open_interest_usd"] or 0.0) >= PERP_MIN_OI_USD
+            and (
+                (c["open_interest_usd"] or 0.0) >= 1_000_000.0
+                or (c["quote_vol_24h"] or 0.0) >= PERP_ALT_SPOT_VOL_USD
+            )
             and c["base"] not in MAJOR_BASES
         ],
         key=lambda x: (abs(x["funding_8h_eq_pct"]), x["open_interest_usd"] or 0.0),
         reverse=True,
     )
 
+    # Prioritize spot_1h breakouts ahead of perp_funding extremes
     triggered_list = sorted(
         [c for c in all_candidates.values() if c["triggered"] and c["base"] != "BTC"],
         key=lambda x: (
+            1 if x["trigger_type"] == "spot_1h" else 0,
             1 if x["base"] not in MAJOR_BASES else 0,
             x["severity_score"],
             x["quote_vol_24h"] or x["open_interest_usd"] or 0.0,
@@ -632,6 +701,7 @@ def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
 
     return {
         "timestamp_utc": iso_utc(now),
+        "binance_spot_symbols": binance_spot_symbols,
         "btc": btc_context,
         "all_candidates": all_candidates,
         "spot_1h_ranked": spot_1h_ranked,
@@ -709,6 +779,7 @@ def choose_secondary_peer(
     lead_type = lead.get("trigger_type") or (
         "spot_1h" if lead.get("change_1h_pct") is not None else "perp_funding"
     )
+    binance_spot_symbols = scan.get("binance_spot_symbols")
 
     pool: list[dict[str, Any]] = []
     if lead_type == "perp_funding":
@@ -722,15 +793,19 @@ def choose_secondary_peer(
     dedup_peers: list[dict[str, Any]] = []
     for item in pool:
         b = item["base"]
-        if b not in seen:
-            seen.add(b)
-            dedup_peers.append(item)
+        if b in seen:
+            continue
+        if binance_spot_symbols is not None and b not in binance_spot_symbols:
+            continue
+        seen.add(b)
+        dedup_peers.append(item)
 
     if lead_base not in MAJOR_BASES:
         for maj in ("ETH", "SOL", "BNB"):
             if maj not in seen and maj in scan["all_candidates"]:
-                seen.add(maj)
-                dedup_peers.append(scan["all_candidates"][maj])
+                if binance_spot_symbols is None or maj in binance_spot_symbols:
+                    seen.add(maj)
+                    dedup_peers.append(scan["all_candidates"][maj])
 
     for peer in dedup_peers:
         candidate_tags = {f"${lead_base}", "$BTC", f"${peer['base']}"}
@@ -745,7 +820,39 @@ def choose_secondary_peer(
         peer = dedup_peers[0]
         return peer, [f"${lead_base}", "$BTC", f"${peer['base']}"]
 
-    raise RuntimeError("Unable to select a valid secondary peer for 3-cashtag Discover post.")
+    raise RuntimeError("Unable to select a valid Binance Spot secondary peer for 3-cashtag Discover post.")
+
+
+def build_ranked_table_items(
+    lead: dict[str, Any],
+    peer_source: list[dict[str, Any]],
+    is_funding: bool,
+) -> list[dict[str, Any]]:
+    """Build Top 5 right-column table rows strictly sorted descending by |metric|.
+
+    Never inverts the ranking order by forcing a lower-magnitude lead coin to #01.
+    """
+    metric_key = "funding_8h_eq_pct" if is_funding else "change_1h_pct"
+    tie_key = "open_interest_usd" if is_funding else "quote_vol_24h"
+
+    merged: dict[str, dict[str, Any]] = {}
+    for item in peer_source:
+        if item.get("base"):
+            merged[item["base"]] = item
+    merged[lead["base"]] = lead
+
+    ranked = sorted(
+        merged.values(),
+        key=lambda x: (
+            abs(float(x.get(metric_key) or 0.0)),
+            float(x.get(tie_key) or 0.0),
+        ),
+        reverse=True,
+    )
+    top5 = ranked[:5]
+    if all(item["base"] != lead["base"] for item in top5):
+        top5 = ranked[:4] + [lead]
+    return top5
 
 
 def build_anomaly_chart_html(
@@ -753,7 +860,7 @@ def build_anomaly_chart_html(
     scan: dict[str, Any],
     mode: str,
 ) -> str:
-    """Build 2400x1350px Minimal Swiss Card HTML for ANOMALY RADAR with orderflow pills & macro strip."""
+    """Build 2400x1350px Minimal Swiss Card HTML for ANOMALY RADAR with strictly descending ranking."""
     timestamp_utc = scan["timestamp_utc"]
     btc = scan["btc"]
     lead_base = lead["base"]
@@ -788,7 +895,7 @@ def build_anomaly_chart_html(
             </div>
             <div class="hero-value-block">
               <div class="hero-metric num {tone}{size_cls}">{esc(hero_val)}</div>
-              <div class="hero-caption">1h Candle Move · Binance Spot (&ge;$15M 24h Vol)</div>
+              <div class="hero-caption">1h Candle Move · Binance Spot (&ge;$20M Vol · &ge;1.8x)</div>
               {of_pills}
             </div>
           </div>
@@ -835,7 +942,7 @@ def build_anomaly_chart_html(
             </div>
             <div class="hero-value-block">
               <div class="hero-metric num {tone}{size_cls}">{esc(hero_val)}</div>
-              <div class="hero-caption">8h-Equivalent Market Perp Funding (OI &ge;$1M)</div>
+              <div class="hero-caption">8h-Equivalent Market Perp Funding (Binance Spot Listed)</div>
               {of_pills}
             </div>
           </div>
@@ -876,8 +983,9 @@ def build_anomaly_chart_html(
     </section>
     """
 
+    # Strictly sorted descending by |metric|; highlight the true rank row of lead_base
     peer_source = scan["funding_ranked"] if is_funding else scan["spot_1h_ranked"]
-    table_items = [lead] + [c for c in peer_source if c["base"] != lead_base][:4]
+    table_items = build_ranked_table_items(lead, peer_source, is_funding=is_funding)
 
     rows_html: list[str] = []
     if not is_funding:
@@ -889,12 +997,14 @@ def build_anomaly_chart_html(
             vol_str = format_compact_usd(item.get("quote_vol_24h"))
             t = tone_class(pct_1h)
             bar_pct = max(8.0, min(100.0, (abs(pct_1h) / max_abs) * 100.0))
+            is_lead_row = asset == lead_base
+            rank_num = f"{idx + 1:02d}"
             rank_badge = (
-                '<span class="rank-top num">01</span>'
-                if idx == 0
-                else f'<span class="rank num">{idx + 1:02d}</span>'
+                f'<span class="rank-top num">{rank_num}</span>'
+                if is_lead_row
+                else f'<span class="rank num">{rank_num}</span>'
             )
-            top_cls = " is-top" if idx == 0 else ""
+            top_cls = " is-top" if is_lead_row else ""
             rows_html.append(
                 f"""
                 <div class="t-row radar-spot-cols{top_cls}">
@@ -918,7 +1028,7 @@ def build_anomaly_chart_html(
         }
         """
         table_title = "Intraday 1h Spot Movers"
-        table_meta = "24h Vol ≥ $15M · Trigger: |1h| ≥ 6.0%"
+        table_meta = "24h Vol ≥ $20M · Trigger: |1h| ≥ 7.0% & Vol ≥ 1.8x"
         table_header = """
           <div>#</div>
           <div>Pair / Spot</div>
@@ -928,8 +1038,8 @@ def build_anomaly_chart_html(
         """
         ref_footer = (
             '<div class="ref-strip">'
-            '<span>Filter: Spot Vol &ge; $15M &middot; Excl. Stables &amp; Wrapped</span>'
-            '<span class="num">Threshold <strong>|1h| &ge; 6.0%</strong></span>'
+            '<span>Filter: Binance Spot Vol &ge; $20M &middot; Excl. Stables &amp; Wrapped</span>'
+            '<span class="num">Threshold <strong>|1h| &ge; 7.0% &middot; 1.8x</strong></span>'
             "</div>"
         )
         title = "Anomaly Radar · 1h Volatility Alert"
@@ -946,12 +1056,14 @@ def build_anomaly_chart_html(
             oi_str = format_compact_usd(item.get("open_interest_usd"))
             t = tone_class(rate_8h)
             half_width = max(4.0, min(49.0, (abs(rate_8h) / max_abs) * 49.0))
+            is_lead_row = asset == lead_base
+            rank_num = f"{idx + 1:02d}"
             rank_badge = (
-                '<span class="rank-top num">01</span>'
-                if idx == 0
-                else f'<span class="rank num">{idx + 1:02d}</span>'
+                f'<span class="rank-top num">{rank_num}</span>'
+                if is_lead_row
+                else f'<span class="rank num">{rank_num}</span>'
             )
-            top_cls = " is-top" if idx == 0 else ""
+            top_cls = " is-top" if is_lead_row else ""
             rows_html.append(
                 f"""
                 <div class="t-row radar-fund-cols{top_cls}">
@@ -979,7 +1091,7 @@ def build_anomaly_chart_html(
         }
         """
         table_title = "Perp Funding Outliers"
-        table_meta = "Perp OI ≥ $1M · Trigger: |8h-eq| ≥ 0.50%"
+        table_meta = "Binance Spot Listed · Trigger: |8h-eq| ≥ 1.50%"
         table_header = """
           <div>#</div>
           <div>Pair / Mark</div>
@@ -990,7 +1102,7 @@ def build_anomaly_chart_html(
         ref_footer = (
             '<div class="ref-strip">'
             '<span>Negative: Shorts pay Longs &middot; Positive: Longs pay Shorts</span>'
-            '<span class="num">Threshold <strong>|8h-eq| &ge; 0.50%</strong></span>'
+            '<span class="num">Threshold <strong>|8h-eq| &ge; 1.50%</strong></span>'
             "</div>"
         )
         title = "Anomaly Radar · Perp Funding Alert"
@@ -1068,6 +1180,34 @@ def _build_intel_snippet(
     return " On the flow tape, " + ", ".join(parts[:2]) + "."
 
 
+def resolve_safe_regime(lead: dict[str, Any]) -> str:
+    """Double-check regime against hard price & volume gates so breakout/squeeze copy
+    is NEVER rendered when change_24h_pct <= 0 or vol_spike_ratio < 1.5."""
+    of = lead.get("orderflow") or {}
+    regime = of.get("regime") or "ACTIVE_ROTATION"
+    chg_24h = lead.get("change_24h_pct")
+    chg_1h = of.get("change_1h_pct") if of.get("change_1h_pct") is not None else lead.get("change_1h_pct")
+    vspike = of.get("vol_spike_ratio") if of.get("vol_spike_ratio") is not None else lead.get("vol_spike_ratio")
+    f8 = lead.get("funding_8h_eq_pct")
+
+    verified_up_and_vol = (
+        chg_24h is not None
+        and float(chg_24h) > 0.0
+        and vspike is not None
+        and float(vspike) >= 1.5
+    )
+
+    if regime == "SHORT_SQUEEZE":
+        if not (verified_up_and_vol and chg_1h is not None and float(chg_1h) >= 2.5):
+            return "CROWDED_SHORTS" if (f8 is not None and float(f8) <= -0.15) else "ACTIVE_ROTATION"
+
+    if regime == "SPOT_LED_BREAKOUT":
+        if not verified_up_and_vol:
+            return "CROWDED_SHORTS" if (f8 is not None and float(f8) <= -0.35) else "ACTIVE_ROTATION"
+
+    return regime
+
+
 def build_discover_post(
     lead: dict[str, Any],
     peer: dict[str, Any],
@@ -1075,7 +1215,10 @@ def build_discover_post(
     mode: str,
     template_id: str,
 ) -> str:
-    """Build a crisp, Discover-compliant English post from the 14-template regime bank."""
+    """Build a crisp, Discover-compliant English post from the 14-template regime bank.
+
+    Guards against any breakout/squeeze phrasing unless change_24h_pct > 0 and vol_spike_ratio >= 1.5.
+    """
     lead_tag = f"${lead['base']}"
     peer_tag = f"${peer['base']}"
     btc = scan["btc"]
@@ -1086,7 +1229,13 @@ def build_discover_post(
     lead_px = format_trader_price(lead.get("price"))
     intel_sentence = _build_intel_snippet(lead, macro)
 
-    # Core headline metric depending on trigger mode
+    # Guard template_id against mismatch with verified price & volume conditions
+    safe_regime = resolve_safe_regime(lead)
+    if template_id.startswith(("ssq_", "slb_")) and safe_regime not in ("SHORT_SQUEEZE", "SPOT_LED_BREAKOUT"):
+        template_id = (
+            REGIME_TEMPLATE_IDS.get(safe_regime) or REGIME_TEMPLATE_IDS["ACTIVE_ROTATION"]
+        )[0]
+
     if mode == "spot_1h":
         pct_1h = float(lead.get("change_1h_pct") or 0.0)
         pct_1h_str = format_trader_pct(pct_1h, 1)
@@ -1114,6 +1263,12 @@ def build_discover_post(
         rate_8h_str = f"{format_funding_hero(rate_8h)}/8h-eq"
         rate_1h_str = f"{format_pct(rate_1h, 3)}/1h"
         lead_oi = format_compact_usd(lead.get("open_interest_usd"))
+        lead_24h_val = lead.get("change_24h_pct")
+        lead_24h_note = (
+            f", {format_trader_pct(float(lead_24h_val), 1)} 24h"
+            if lead_24h_val is not None
+            else ""
+        )
         btc_f8 = btc.get("funding_8h_eq_pct")
         btc_f8_str = (
             f"{format_pct(float(btc_f8), 3)}/8h-eq" if btc_f8 is not None else "near flat"
@@ -1134,7 +1289,7 @@ def build_discover_post(
                 f"on {format_compact_usd(peer.get('quote_vol_24h'))} 24h turnover"
             )
         spot_note = (
-            f" ({format_compact_usd(lead['quote_vol_24h'])} Binance Spot vol)"
+            f" ({format_compact_usd(lead['quote_vol_24h'])} Binance Spot vol{lead_24h_note})"
             if lead.get("quote_vol_24h")
             else ""
         )
@@ -1145,7 +1300,9 @@ def build_discover_post(
         )
         signal_short = f"{rate_8h_str} market perp funding"
 
-    # 14 distinct regime-aware templates (Hook + Objective Mechanism + A/B Question)
+    # 14 audited regime-aware templates:
+    # - ONLY slb_* and ssq_* use breakout/squeeze/rising language (hard-gated on change_24h > 0 & vol_spike >= 1.5)
+    # - csh_*, ovl_*, dst_*, rot_* strictly avoid "squeezing higher", "rising spot volume", and "surging"
     templates: dict[str, tuple[str, str, str]] = {
         "slb_1": (
             f"{lead_tag} broke out ({signal_short}) on heavy buyer aggression while $BTC stays steady near {btc_px}.",
@@ -1164,17 +1321,17 @@ def build_discover_post(
         ),
         "ssq_1": (
             f"{lead_tag} is squeezing higher ({signal_short}) against crowded shorts while $BTC anchors near {btc_px}.",
-            "Rising spot prints into negative carry or shrinking open interest point to forced short covering driving sharp repricing across thinner altcoin order books.",
+            "Expanding spot turnover into negative carry or shrinking open interest points to forced short covering driving sharp repricing across thinner altcoin order books.",
             f"Does real spot demand sustain {lead_tag} after shorts clear, or does momentum fade once funding resets near {peer_tag} and $BTC? NFA.",
         ),
         "ssq_2": (
             f"Short-cover pressure just accelerated on {lead_tag} ({signal_short}) while $BTC holds a calm lane at {btc_px}.",
-            "When bears pay steep carry into upward price momentum, mechanical buybacks can amplify volatility quickly until positioning normalizes.",
+            "When bears pay steep carry into upward price momentum and active hourly volume, mechanical buybacks can amplify volatility quickly until positioning normalizes.",
             f"Watching {lead_tag} for a sustained squeeze above {lead_px}, or expecting a post-unwind pullback toward $BTC and {peer_tag} pace? NFA.",
         ),
         "csh_1": (
             f"{lead_tag} shorts are paying steep carry ({signal_short}) while $BTC holds calm near {btc_px}.",
-            "Heavy negative carry alongside meaningful open interest signals crowded downside positioning in thinner altcoin contracts, where modest spot bids can force abrupt basis repricing.",
+            "Heavy negative carry alongside meaningful open interest signals crowded downside positioning in thinner altcoin contracts, where even modest spot bids can force abrupt basis repricing.",
             f"Crowded short unwind setup on {lead_tag}, or does heavy carry pay off if $BTC softens and drags {peer_tag}? NFA.",
         ),
         "csh_2": (
@@ -1193,7 +1350,7 @@ def build_discover_post(
             f"Can spot bids sustain {lead_tag} above {lead_px}, or do overheated longs flush while $BTC and {peer_tag} remain steady? NFA.",
         ),
         "ovl_2": (
-            f"Leveraged long appetite just surged on {lead_tag} ({signal_short}) as $BTC anchors near {btc_px}.",
+            f"Leveraged long positioning is running hot on {lead_tag} ({signal_short}) as $BTC anchors near {btc_px}.",
             "When perpetual funding runs far hotter than benchmark majors, upside continuation depends heavily on fresh spot volume absorbing ongoing carry pressure.",
             f"Real breakout conviction on {lead_tag}, or crowded long leverage due for a reset relative to {peer_tag} and $BTC? NFA.",
         ),
@@ -1299,7 +1456,7 @@ def send_telegram_alert(message: str) -> bool:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Tier 4: Binance Square Anomaly Radar v3")
+    parser = argparse.ArgumentParser(description="Tier 4: Binance Square Anomaly Radar v3.1")
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -1323,6 +1480,7 @@ def main() -> None:
     pub_ctx = scan_published_context(now)
 
     daily_count = int(state.get("daily_count") or 0)
+    daily_funding_count = int(state.get("daily_funding_count") or 0)
     if daily_count >= MAX_DAILY_ANOMALIES and not args.force:
         print(
             f"[SKIP] Daily anomaly cap reached ({daily_count}/{MAX_DAILY_ANOMALIES} for {today_utc} UTC)."
@@ -1343,7 +1501,7 @@ def main() -> None:
         if elapsed_min < MIN_SPACING_MINUTES:
             msg = (
                 f"Minimum post spacing lock active: {elapsed_min:.1f}m elapsed since latest post "
-                f"({iso_utc(latest_post_dt)}), requires >= {MIN_SPACING_MINUTES}m."
+                f"({iso_utc(latest_post_dt)}), requires >= {MIN_SPACING_MINUTES}m (3h)."
             )
             if not args.force:
                 print(f"[SKIP] {msg}")
@@ -1353,13 +1511,19 @@ def main() -> None:
     scan = scan_market_anomalies(now)
     triggered = scan["triggered"]
 
-    eligible_triggered = [
-        c
-        for c in triggered
-        if not is_coin_in_cooldown(
-            c["base"], now, state, pub_ctx["recent_24h_anomaly_coins"]
-        )
-    ]
+    eligible_triggered = []
+    for c in triggered:
+        if is_coin_in_cooldown(
+            c["base"], now, state, pub_ctx["recent_24h_published_coins"]
+        ):
+            continue
+        if (
+            c["trigger_type"] == "perp_funding"
+            and daily_funding_count >= MAX_DAILY_FUNDING_ANOMALIES
+            and not args.force
+        ):
+            continue
+        eligible_triggered.append(c)
 
     lead: dict[str, Any] | None = None
     mode: str = "spot_1h"
@@ -1369,42 +1533,76 @@ def main() -> None:
         mode = lead["trigger_type"] or "spot_1h"
         print(
             f"[MATCH] Triggered anomaly: {lead['base']} (mode={mode}, "
-            f"1h={lead.get('change_1h_pct')}, 8h_funding={lead.get('funding_8h_eq_pct')}, "
+            f"1h={lead.get('change_1h_pct')}, vol_spike={lead.get('vol_spike_ratio')}, "
+            f"8h_funding={lead.get('funding_8h_eq_pct')}, "
             f"vol24h={lead.get('quote_vol_24h')}, oi={lead.get('open_interest_usd')})"
         )
     else:
         if triggered:
-            cooled = ", ".join(c["base"] for c in triggered[:5])
-            print(f"[INFO] Triggered coins currently in 24h cooldown: {cooled}")
+            reasons = []
+            for c in triggered[:5]:
+                if is_coin_in_cooldown(
+                    c["base"], now, state, pub_ctx["recent_24h_published_coins"]
+                ):
+                    reasons.append(f"{c['base']} (24h cooldown)")
+                elif (
+                    c["trigger_type"] == "perp_funding"
+                    and daily_funding_count >= MAX_DAILY_FUNDING_ANOMALIES
+                ):
+                    reasons.append(
+                        f"{c['base']} (funding cap {daily_funding_count}/{MAX_DAILY_FUNDING_ANOMALIES})"
+                    )
+            print(f"[INFO] Triggered candidates skipped by safety locks: {', '.join(reasons)}")
         else:
             print(
-                "[INFO] No market pair met Anomaly Radar thresholds "
-                f"(|1h| >= {SPOT_1H_MOVE_THRESHOLD_PCT}% & vol >= $15M, "
-                f"or |8h-eq funding| >= {FUNDING_8H_THRESHOLD_PCT}% & OI >= $1M)."
+                "[INFO] No Binance Spot pair met hardened Anomaly Radar thresholds "
+                f"(Spot: |1h| >= {SPOT_1H_MOVE_THRESHOLD_PCT}% & vol_spike >= {SPOT_MIN_VOL_SPIKE_RATIO}x & vol >= $20M; "
+                f"Perp: |8h-eq| >= {FUNDING_8H_THRESHOLD_PCT}% & [OI >= $2M or Spot >= $10M])."
             )
 
         if not args.force:
             print("[SKIP] Exiting cleanly without publishing.")
             sys.exit(0)
 
-        if scan["spot_1h_ranked"]:
+        # --dry-run --force: prefer a non-cooled Binance Spot candidate to exercise full pipeline
+        fresh_spot = [
+            c
+            for c in scan["spot_1h_ranked"]
+            if not is_coin_in_cooldown(
+                c["base"], now, state, pub_ctx["recent_24h_published_coins"]
+            )
+        ]
+        fresh_fund = [
+            c
+            for c in scan["funding_ranked"]
+            if not is_coin_in_cooldown(
+                c["base"], now, state, pub_ctx["recent_24h_published_coins"]
+            )
+        ]
+        if fresh_spot:
+            lead = fresh_spot[0]
+            mode = "spot_1h"
+        elif fresh_fund:
+            lead = fresh_fund[0]
+            mode = "perp_funding"
+        elif scan["spot_1h_ranked"]:
             lead = scan["spot_1h_ranked"][0]
             mode = "spot_1h"
         elif scan["funding_ranked"]:
             lead = scan["funding_ranked"][0]
             mode = "perp_funding"
         else:
-            print("[ERROR] No market candidates available even in --force mode.", file=sys.stderr)
+            print("[ERROR] No Binance Spot candidates available even in --force mode.", file=sys.stderr)
             sys.exit(1)
         print(
-            f"[DRY-RUN --force] Selected top live candidate for pipeline verification: "
+            f"[DRY-RUN --force] Selected top live Binance Spot candidate for verification: "
             f"{lead['base']} (mode={mode})"
         )
 
     peer, cashtags = choose_secondary_peer(lead, scan, pub_ctx["recent_12h_tag_sets"])
     enrich_with_intelligence(lead, peer, scan, now)
 
-    regime = (lead.get("orderflow") or {}).get("regime") or "ACTIVE_ROTATION"
+    regime = resolve_safe_regime(lead)
     seed_str = f"{scan['timestamp_utc'][:13]}:{lead['base']}:{mode}:{regime}"
     template_id = select_template_id(regime, state, now, seed_str)
 
@@ -1437,11 +1635,12 @@ def main() -> None:
             sys.exit(1 if args.dry_run else 0)
 
         if args.dry_run:
-            print("\n=== DRY-RUN ANOMALY RADAR v3 PREVIEW ===")
+            print("\n=== DRY-RUN ANOMALY RADAR v3.1 PREVIEW ===")
             print(
                 f"Lead: {lead['base']} | Peer: {peer['base']} | Mode: {mode} | "
                 f"Regime: {regime} | Template: {template_id}"
             )
+            print(f"24h Cooldown Coins Detected: {sorted(pub_ctx['recent_24h_published_coins'])}")
             print(f"Orderflow: {json.dumps(lead.get('orderflow') or {})}")
             print(f"Cashtags: {', '.join(cashtags)}")
             print(f"Draft saved: {draft_md_path}")
@@ -1479,6 +1678,9 @@ def main() -> None:
 
         state["date_utc"] = today_utc
         state["daily_count"] = daily_count + 1
+        state["daily_funding_count"] = daily_funding_count + (
+            1 if mode == "perp_funding" else 0
+        )
         state["last_post_utc"] = pub_utc
         cooldowns = state.get("coin_cooldowns") or {}
         cooldowns[lead["base"]] = pub_utc
@@ -1489,7 +1691,6 @@ def main() -> None:
                 pruned_cooldowns[k] = v
         state["coin_cooldowns"] = pruned_cooldowns
 
-        # Update 48h template anti-repetition history (keep last 72h)
         tpl_cutoff = now - datetime.timedelta(hours=72)
         tpl_hist = [
             entry
@@ -1524,7 +1725,7 @@ def main() -> None:
             else f"Funding 8h-eq: {format_funding_hero(lead.get('funding_8h_eq_pct'))} | OI: {format_compact_usd(lead.get('open_interest_usd'))}"
         )
         tg_msg = (
-            f"🚨 Anomaly Radar v3 Published ({state['daily_count']}/{MAX_DAILY_ANOMALIES} UTC)\n"
+            f"🚨 Anomaly Radar v3.1 Published ({state['daily_count']}/{MAX_DAILY_ANOMALIES} UTC)\n"
             f"Coin: ${lead['base']} ({regime})\n"
             f"Signal: {metric_summary}\n"
             f"Link: {post_url}"

@@ -460,17 +460,14 @@ def classify_regime(
 
     Labels:
       - DISTRIBUTION_RISK: 24h price >= +15% while 24h taker buy < 49%
-      - SHORT_SQUEEZE: price positive AND (funding_8h_eq <= -0.15% OR oi_delta_4h <= -5%)
-      - SPOT_LED_BREAKOUT: price positive AND taker_buy_24h >= 55% AND vol_spike_ratio >= 1.8
-      - CROWDED_SHORTS: funding_8h_eq <= -0.35% AND perp_oi >= $1M
+      - SHORT_SQUEEZE: ALL required -> change_1h >= +2.5%, change_24h > 0,
+        vol_spike_ratio >= 1.5, AND (funding_8h_eq <= -0.15% OR oi_delta_4h <= -5%)
+      - SPOT_LED_BREAKOUT: change_24h > 0 AND taker_buy_24h >= 55% AND vol_spike_ratio >= 1.8
+      - CROWDED_SHORTS: deep negative funding (<= -0.35% with OI >= $1M, OR <= -0.15%
+        when price_24h <= 0 or vol_spike_ratio < 1.2) — never mislabeled as SHORT_SQUEEZE
       - OVERHEATED_LONGS: funding_8h_eq >= +0.15% AND perp_oi >= $1M
       - ACTIVE_ROTATION: default objective rotation label
     """
-    price_up = (
-        (price_change_24h_pct is not None and price_change_24h_pct > 0)
-        or (change_1h_pct is not None and change_1h_pct > 0)
-    )
-
     if (
         price_change_24h_pct is not None
         and price_change_24h_pct >= 15.0
@@ -479,14 +476,24 @@ def classify_regime(
     ):
         return "DISTRIBUTION_RISK"
 
-    if price_up and (
+    is_squeeze_price_and_vol = (
+        change_1h_pct is not None
+        and change_1h_pct >= 2.5
+        and price_change_24h_pct is not None
+        and price_change_24h_pct > 0.0
+        and vol_spike_ratio is not None
+        and vol_spike_ratio >= 1.5
+    )
+    has_squeeze_catalyst = (
         (funding_8h_eq_pct is not None and funding_8h_eq_pct <= -0.15)
         or (oi_delta_4h_pct is not None and oi_delta_4h_pct <= -5.0)
-    ):
+    )
+    if is_squeeze_price_and_vol and has_squeeze_catalyst:
         return "SHORT_SQUEEZE"
 
     if (
-        price_up
+        price_change_24h_pct is not None
+        and price_change_24h_pct > 0.0
         and taker_buy_pct_24h is not None
         and taker_buy_pct_24h >= 55.0
         and vol_spike_ratio is not None
@@ -494,13 +501,20 @@ def classify_regime(
     ):
         return "SPOT_LED_BREAKOUT"
 
-    if (
-        funding_8h_eq_pct is not None
-        and funding_8h_eq_pct <= -0.35
-        and perp_oi_usd is not None
-        and perp_oi_usd >= 1_000_000.0
-    ):
-        return "CROWDED_SHORTS"
+    # Deep negative funding without confirmed squeeze momentum/volume -> CROWDED_SHORTS
+    weak_or_negative_spot = (
+        (price_change_24h_pct is not None and price_change_24h_pct <= 0.0)
+        or (vol_spike_ratio is not None and vol_spike_ratio < 1.2)
+    )
+    if funding_8h_eq_pct is not None:
+        if funding_8h_eq_pct <= -0.35 and (
+            weak_or_negative_spot or (perp_oi_usd is not None and perp_oi_usd >= 1_000_000.0)
+        ):
+            return "CROWDED_SHORTS"
+        if funding_8h_eq_pct <= -0.15 and weak_or_negative_spot and (
+            perp_oi_usd is None or perp_oi_usd >= 1_000_000.0
+        ):
+            return "CROWDED_SHORTS"
 
     if (
         funding_8h_eq_pct is not None
