@@ -1,9 +1,10 @@
 {
   "date_utc": "2026-12-29",
-  "daily_count": 1,
-  "last_post_utc": "2026-12-29T09:26:47Z",
+  "daily_count": 2,
+  "last_post_utc": "2026-12-29T11:01:26Z",
   "coin_cooldowns": {
-    "MEME": "2026-12-29T09:26:47Z"
+    "MEME": "2026-12-29T09:26:47Z",
+    "INIT": "2026-12-29T11:01:26Z"
   },
   "history": [
     {
@@ -18,6 +19,27 @@
       "post_id": "404050769136668",
       "post_url": "https://app.binance.com/uni-qr/cpos/404050769136668?r=EX4D3A92&l=vi",
       "archive_file": "queue/published/anomaly_2026-12-29_1626_meme.md"
+    },
+    {
+      "published_at_utc": "2026-12-29T11:01:26Z",
+      "coin": "INIT",
+      "mode": "perp_funding",
+      "regime": "SHORT_SQUEEZE",
+      "template_id": "ssq_1",
+      "cashtags": [
+        "$INIT",
+        "$BTC",
+        "$MNT"
+      ],
+      "post_id": "404074029142899",
+      "post_url": "https://app.binance.com/uni-qr/cpos/404074029142899?r=EX4D3A92&l=vi",
+      "archive_file": "queue/published/anomaly_2026-12-29_1801_init.md"
+    }
+  ],
+  "template_history": [
+    {
+      "id": "ssq_1",
+      "used_at_utc": "2026-12-29T11:01:26Z"
     }
   ]
 }
