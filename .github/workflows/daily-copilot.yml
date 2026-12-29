@@ -1,0 +1,45 @@
+name: Daily Manual Copilot (Telegram)
+
+on:
+  schedule:
+    # 12:30 UTC = 19:30 Asia/Ho_Chi_Minh (UTC+7) daily
+    - cron: '30 12 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run mode (build briefing without sending Telegram message)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-copilot
+  cancel-in-progress: false
+
+jobs:
+  daily-copilot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Run Daily Manual Copilot
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          if [ "${DRY_RUN}" = "true" ]; then
+            python3 scripts/daily_copilot.py --dry-run
+          else
+            python3 scripts/daily_copilot.py
+          fi
