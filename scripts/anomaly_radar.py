@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Tier 4: Anomaly Radar — Intraday Volatility & Perp Funding Outlier Detector.
+"""Tier 4: Anomaly Radar v3 — Pro Intraday Volatility, Orderflow & Perp Funding Detector.
 
 100% free pure-Python scanner (no paid LLM APIs):
   - Scans Binance Spot 24h + 1h klines (data-api.binance.vision) and Hyperliquid
     Perpetual Funding/OI (api.hyperliquid.xyz).
-  - Filters out stablecoins, wrapped tokens, invalid cashtags, and Spot pairs
-    with 24h quote volume < $15,000,000.
+  - Enriches triggered candidates with Spot Orderflow (taker buy %, vol spike,
+    7d high breakout), rolling 48h OI deltas (data/market_history.json),
+    objective regime classification (orderflow_engine.py), and free Macro/On-chain
+    context (macro_onchain.py: Fear & Greed, Stablecoin 7d flow, DEX volume).
   - Triggers ONLY on real anomalies:
       * Spot 1h move: |1h_change_pct| >= 6.0% AND 24h_vol >= $15M; OR
       * Perp funding extreme: |funding_8h_eq_pct| >= 0.50% AND perp_oi >= $1M.
@@ -13,11 +15,11 @@
       * Max 2 Anomaly posts per UTC day
       * Min 90 minutes spacing since the latest published post (any tier)
       * 24-hour cooldown per lead coin
-  - Generates a 2400x1350px Minimal Swiss Card PNG (reusing generate_chart.py),
-    builds a Discover-compliant English post, validates via compliance_check.py,
+      * 48-hour anti-repetition across 14 regime-aware copy templates
+  - Generates a 2400x1350px Minimal Swiss Card PNG (reusing generate_chart.py
+    including orderflow pills & macro strip), validates via compliance_check.py,
     publishes via square-post/scripts/post-image.mjs, archives to
-    queue/published/anomaly_YYYY-MM-DD_HHMM_<symbol>.{md,png} (so it never
-    interferes with Tier 3's 3/day cap for YYYY-MM-DD_*.md slots), updates
+    queue/published/anomaly_YYYY-MM-DD_HHMM_<symbol>.{md,png}, updates
     data/anomaly_state.json, and notifies Telegram if configured.
 """
 
@@ -34,7 +36,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
@@ -58,10 +59,18 @@ from generate_chart import (  # noqa: E402
     format_funding_hero,
     format_pct,
     format_price,
+    format_signed_compact_usd,
     render_charts,
-    strip_usdt,
+    render_macro_strip,
+    render_orderflow_pills,
     tone_class,
     wrap_html,
+)
+from macro_onchain import fetch_macro_onchain  # noqa: E402
+from orderflow_engine import (  # noqa: E402
+    build_asset_orderflow_block,
+    fetch_spot_orderflow,
+    load_market_history,
 )
 
 SPOT_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
@@ -72,11 +81,12 @@ SPOT_1H_MOVE_THRESHOLD_PCT = 6.0
 FUNDING_8H_THRESHOLD_PCT = 0.50
 PERP_MIN_OI_USD = 1_000_000.0
 
-# Anti-spam locks
+# Anti-spam & template locks
 MAX_DAILY_ANOMALIES = 2
 MIN_SPACING_MINUTES = 90
 COIN_COOLDOWN_HOURS = 24
 DUPLICATE_CASHTAG_WINDOW_HOURS = 12
+TEMPLATE_COOLDOWN_HOURS = 48
 
 CASHTAG_BASE_RE = re.compile(r"^[A-Z]{2,10}$")
 CASHTAG_IN_TEXT_RE = re.compile(r"(?<![A-Za-z0-9])\$[A-Z]{2,10}\b")
@@ -137,6 +147,16 @@ EXCLUDED_WRAPPED_BASES = {
 
 EXCLUDED_BASES = EXCLUDED_STABLECOIN_BASES | EXCLUDED_WRAPPED_BASES
 
+# 14 distinct regime-aware template IDs (anti-repetition tracked over 48h)
+REGIME_TEMPLATE_IDS: dict[str, list[str]] = {
+    "SPOT_LED_BREAKOUT": ["slb_1", "slb_2", "slb_3"],
+    "SHORT_SQUEEZE": ["ssq_1", "ssq_2"],
+    "CROWDED_SHORTS": ["csh_1", "csh_2", "csh_3"],
+    "OVERHEATED_LONGS": ["ovl_1", "ovl_2"],
+    "DISTRIBUTION_RISK": ["dst_1", "dst_2"],
+    "ACTIVE_ROTATION": ["rot_1", "rot_2"],
+}
+
 
 def utc_now() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
@@ -163,7 +183,6 @@ def is_valid_base(base: str) -> bool:
 
 
 def format_trader_price(price: float | None) -> str:
-    """Natural trader-style rounded price for post prose (e.g., $48.5K, $0.0244)."""
     if price is None:
         return "N/A"
     p = float(price)
@@ -222,8 +241,6 @@ def fetch_1h_kline(symbol: str, now_ms: int) -> dict[str, Any] | None:
         return None
 
     candle_age_min = ((now_ms - open_ms) / 60_000.0) if open_ms else 60.0
-    # Near the top of a new hour (<15m elapsed), also consider the just-closed 1h bar
-    # so a 30m cron firing right at :00 does not miss an impulse bar that just closed.
     if candle_age_min < 15.0 and prev_pct is not None and abs(prev_pct) > abs(live_pct):
         selected_pct = prev_pct
         candle_window = "closed 1h"
@@ -247,6 +264,7 @@ def load_state(state_path: str, today_utc: str) -> dict[str, Any]:
         "daily_count": 0,
         "last_post_utc": None,
         "coin_cooldowns": {},
+        "template_history": [],
         "history": [],
     }
     if not os.path.isfile(state_path):
@@ -264,6 +282,7 @@ def load_state(state_path: str, today_utc: str) -> dict[str, Any]:
         data["daily_count"] = 0
     data.setdefault("last_post_utc", None)
     data.setdefault("coin_cooldowns", {})
+    data.setdefault("template_history", [])
     data.setdefault("history", [])
     return data
 
@@ -275,8 +294,36 @@ def save_state(state_path: str, state: dict[str, Any]) -> None:
         fh.write("\n")
 
 
+def select_template_id(
+    regime: str,
+    state: dict[str, Any],
+    now: datetime.datetime,
+    seed_str: str,
+) -> str:
+    """Pick a regime-appropriate template ID not used in the last 48 hours."""
+    candidates = REGIME_TEMPLATE_IDS.get(regime) or REGIME_TEMPLATE_IDS["ACTIVE_ROTATION"]
+    cutoff = now - datetime.timedelta(hours=TEMPLATE_COOLDOWN_HOURS)
+
+    recent_used: dict[str, datetime.datetime] = {}
+    for entry in state.get("template_history") or []:
+        if not isinstance(entry, dict):
+            continue
+        tid = entry.get("id")
+        ts = parse_iso_utc(entry.get("used_at_utc"))
+        if tid and ts and ts >= cutoff:
+            if tid not in recent_used or ts > recent_used[tid]:
+                recent_used[tid] = ts
+
+    fresh = [tid for tid in candidates if tid not in recent_used]
+    if fresh:
+        idx = int(hashlib.sha256(seed_str.encode("utf-8")).hexdigest(), 16) % len(fresh)
+        return fresh[idx]
+
+    # If all variants for this regime were used within 48h, pick least recently used
+    return min(candidates, key=lambda tid: recent_used.get(tid, cutoff))
+
+
 def get_file_publish_time(path: str) -> datetime.datetime | None:
-    """Resolve post publication UTC timestamp from Published-At-UTC footer, git log, or mtime."""
     try:
         with open(path, "r", encoding="utf-8") as fh:
             content = fh.read()
@@ -312,8 +359,6 @@ def get_file_publish_time(path: str) -> datetime.datetime | None:
 
 
 def scan_published_context(now: datetime.datetime) -> dict[str, Any]:
-    """Read queue/published/ and queue/pending/ for latest timestamp, recent 12h cashtag sets,
-    and recently led anomaly coins."""
     published_dir = os.path.join(REPO_ROOT, "queue", "published")
     pending_dir = os.path.join(REPO_ROOT, "queue", "pending")
 
@@ -444,7 +489,6 @@ def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
         f"[INFO] Retrieved 1h klines for {len(kline_results)}/{len(eligible_spot_symbols)} pairs."
     )
 
-    # Assemble unified candidate records (Spot 1h movers + Perp funding candidates)
     all_candidates: dict[str, dict[str, Any]] = {}
 
     for base, kinfo in kline_results.items():
@@ -513,7 +557,6 @@ def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
             "severity_score": max(spot_score, funding_score),
         }
 
-    # Include eligible Hyperliquid Perp assets that meet OI threshold (even if Spot < $15M or not on Binance Spot)
     for asset, perp in hl_perps.items():
         if not is_valid_base(asset):
             continue
@@ -553,7 +596,6 @@ def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
             ),
         }
 
-    # Build sorted lists
     spot_1h_ranked = sorted(
         [
             c
@@ -598,13 +640,71 @@ def scan_market_anomalies(now: datetime.datetime) -> dict[str, Any]:
     }
 
 
+def enrich_with_intelligence(
+    lead: dict[str, Any],
+    peer: dict[str, Any],
+    scan: dict[str, Any],
+    now: datetime.datetime,
+) -> dict[str, Any]:
+    """Attach orderflow blocks to lead, peer, and BTC, and fetch macro_onchain safely."""
+    of_symbols = ["BTCUSDT"]
+    daily_targets: list[str] = []
+    for rec in (lead, peer):
+        sym = rec.get("spot_symbol")
+        if sym:
+            of_symbols.append(sym)
+            daily_targets.append(sym)
+
+    of_map = fetch_spot_orderflow(
+        of_symbols,
+        daily_breakout_symbols=daily_targets,
+        max_symbols=6,
+        max_daily_symbols=2,
+    )
+    snapshots = load_market_history()
+
+    btc = scan["btc"]
+    btc["orderflow"] = build_asset_orderflow_block(
+        base_asset="BTC",
+        spot_symbol="BTCUSDT",
+        spot_orderflow_map=of_map,
+        snapshots=snapshots,
+        now_utc=now,
+        price_change_24h_pct=btc.get("change_24h_pct"),
+        funding_8h_eq_pct=btc.get("funding_8h_eq_pct"),
+        perp_oi_usd=btc.get("open_interest_usd"),
+    )
+
+    for rec in (lead, peer):
+        rec["orderflow"] = build_asset_orderflow_block(
+            base_asset=rec["base"],
+            spot_symbol=rec.get("spot_symbol"),
+            spot_orderflow_map=of_map,
+            snapshots=snapshots,
+            now_utc=now,
+            price_change_24h_pct=rec.get("change_24h_pct"),
+            funding_8h_eq_pct=rec.get("funding_8h_eq_pct"),
+            perp_oi_usd=rec.get("open_interest_usd"),
+        )
+
+    try:
+        macro_onchain = fetch_macro_onchain()
+    except Exception:
+        macro_onchain = {
+            "fetched_at_utc": iso_utc(now),
+            "fear_greed": None,
+            "stablecoins": None,
+            "dex_volume": None,
+        }
+    scan["macro_onchain"] = macro_onchain
+    return macro_onchain
+
+
 def choose_secondary_peer(
     lead: dict[str, Any],
     scan: dict[str, Any],
     recent_12h_tag_sets: list[set[str]],
 ) -> tuple[dict[str, Any], list[str]]:
-    """Select a secondary peer (and return final 3 unique cashtags) that satisfies
-    compliance_check.py: exact 3 unique $cashtags, >= 1 altcoin, no 12h set collision."""
     lead_base = lead["base"]
     lead_type = lead.get("trigger_type") or (
         "spot_1h" if lead.get("change_1h_pct") is not None else "perp_funding"
@@ -618,7 +718,6 @@ def choose_secondary_peer(
         pool.extend(scan["spot_1h_ranked"])
         pool.extend(scan["funding_ranked"])
 
-    # Deduplicate pool excluding lead and BTC
     seen = {lead_base, "BTC"}
     dedup_peers: list[dict[str, Any]] = []
     for item in pool:
@@ -627,7 +726,6 @@ def choose_secondary_peer(
             seen.add(b)
             dedup_peers.append(item)
 
-    # Also allow ETH/SOL/BNB as fallback peers when lead is already an altcoin
     if lead_base not in MAJOR_BASES:
         for maj in ("ETH", "SOL", "BNB"):
             if maj not in seen and maj in scan["all_candidates"]:
@@ -635,9 +733,6 @@ def choose_secondary_peer(
                 dedup_peers.append(scan["all_candidates"][maj])
 
     for peer in dedup_peers:
-        if lead_base == "BTC":
-            # Ensure we still get 2 altcoins if BTC itself triggered
-            continue
         candidate_tags = {f"${lead_base}", "$BTC", f"${peer['base']}"}
         if len(candidate_tags) != 3:
             continue
@@ -646,7 +741,6 @@ def choose_secondary_peer(
         if candidate_tags not in recent_12h_tag_sets:
             return peer, [f"${lead_base}", "$BTC", f"${peer['base']}"]
 
-    # Fallback if all checked peers collided or lead was BTC
     if dedup_peers:
         peer = dedup_peers[0]
         return peer, [f"${lead_base}", "$BTC", f"${peer['base']}"]
@@ -659,14 +753,15 @@ def build_anomaly_chart_html(
     scan: dict[str, Any],
     mode: str,
 ) -> str:
-    """Build 2400x1350px Minimal Swiss Card HTML for ANOMALY RADAR."""
+    """Build 2400x1350px Minimal Swiss Card HTML for ANOMALY RADAR with orderflow pills & macro strip."""
     timestamp_utc = scan["timestamp_utc"]
     btc = scan["btc"]
     lead_base = lead["base"]
     is_funding = mode == "perp_funding"
+    of_pills = render_orderflow_pills(lead.get("orderflow"))
+    macro_strip = render_macro_strip(scan.get("macro_onchain"))
 
     if not is_funding:
-        # Spot 1h Move Hero
         pct_1h = float(lead.get("change_1h_pct") or 0.0)
         tone = tone_class(pct_1h)
         dir_label = "1h Surge" if pct_1h >= 0 else "1h Flush"
@@ -694,6 +789,7 @@ def build_anomaly_chart_html(
             <div class="hero-value-block">
               <div class="hero-metric num {tone}{size_cls}">{esc(hero_val)}</div>
               <div class="hero-caption">1h Candle Move · Binance Spot (&ge;$15M 24h Vol)</div>
+              {of_pills}
             </div>
           </div>
           <div class="hero-stats cols-3">
@@ -713,7 +809,6 @@ def build_anomaly_chart_html(
         </section>
         """
     else:
-        # Perp Funding Extreme Hero
         rate_8h = float(lead.get("funding_8h_eq_pct") or 0.0)
         rate_1h = float(lead.get("funding_1h_pct") or 0.0)
         tone = tone_class(rate_8h)
@@ -741,6 +836,7 @@ def build_anomaly_chart_html(
             <div class="hero-value-block">
               <div class="hero-metric num {tone}{size_cls}">{esc(hero_val)}</div>
               <div class="hero-caption">8h-Equivalent Market Perp Funding (OI &ge;$1M)</div>
+              {of_pills}
             </div>
           </div>
           <div class="hero-stats cols-3">
@@ -760,7 +856,6 @@ def build_anomaly_chart_html(
         </section>
         """
 
-    # Bottom-Left: BTC Benchmark Anchor
     btc_pct = float(btc.get("change_24h_pct") or 0.0)
     btc_tone = tone_class(btc_pct)
     btc_html = f"""
@@ -777,10 +872,10 @@ def build_anomaly_chart_html(
         <span>24h Vol <strong>{esc(format_compact_usd(btc.get("quote_vol_24h")))}</strong></span>
         <span>Perp OI <strong>{esc(format_compact_usd(btc.get("open_interest_usd")))}</strong></span>
       </div>
+      {macro_strip}
     </section>
     """
 
-    # Right Table: Top 5 Radar Context Rows (ensure lead is row #1)
     peer_source = scan["funding_ranked"] if is_funding else scan["spot_1h_ranked"]
     table_items = [lead] + [c for c in peer_source if c["base"] != lead_base][:4]
 
@@ -933,166 +1028,199 @@ def build_anomaly_chart_html(
     )
 
 
+def _build_intel_snippet(
+    lead: dict[str, Any], macro: dict[str, Any] | None
+) -> str:
+    """Build one concise factual clause with real non-None Orderflow / On-chain metrics."""
+    of = lead.get("orderflow") or {}
+    parts: list[str] = []
+
+    tb24 = of.get("taker_buy_pct_24h")
+    vspike = of.get("vol_spike_ratio")
+    oi_d4 = of.get("oi_delta_4h_pct")
+    is_brk = of.get("is_7d_high_breakout")
+
+    if tb24 is not None and vspike is not None:
+        parts.append(f"taker buy flow sits at {tb24:.0f}% with {vspike:.1f}x hourly volume")
+    elif tb24 is not None:
+        parts.append(f"24h taker buy share stands at {tb24:.0f}%")
+    elif vspike is not None:
+        parts.append(f"hourly volume is running at {vspike:.1f}x its 24h pace")
+
+    if is_brk is True:
+        parts.append("clearing its 7-day high")
+
+    if oi_d4 is not None:
+        parts.append(f"perp OI shifted {format_trader_pct(float(oi_d4), 1)} over 4h")
+
+    if len(parts) < 2 and isinstance(macro, dict):
+        fg = macro.get("fear_greed") or {}
+        sc = macro.get("stablecoins") or {}
+        if fg.get("value") is not None and fg.get("classification"):
+            parts.append(f"Fear & Greed sits at {fg['value']} ({fg['classification']})")
+        elif sc.get("stablecoin_7d_change_usd") is not None:
+            parts.append(
+                f"7d stablecoin supply changed {format_signed_compact_usd(sc['stablecoin_7d_change_usd'])}"
+            )
+
+    if not parts:
+        return ""
+    return " On the flow tape, " + ", ".join(parts[:2]) + "."
+
+
 def build_discover_post(
     lead: dict[str, Any],
     peer: dict[str, Any],
     scan: dict[str, Any],
     mode: str,
+    template_id: str,
 ) -> str:
-    """Build a crisp, Discover-compliant English post (pure Python, zero LLM).
-
-    Rules enforced:
-      - Lead $cashtag within first 8 words
-      - Exactly 3 unique $cashtags ($LEAD, $BTC, $PEER), >= 1 altcoin
-      - 450-850 chars (well within 250-1800)
-      - Max 1 'Binance Spot', max 1 'market perp funding', zero competitor names
-      - Objective market flow insight + short A/B question + NFA
-      - Template rotation based on symbol+date hash to avoid repetitive openings
-    """
+    """Build a crisp, Discover-compliant English post from the 14-template regime bank."""
     lead_tag = f"${lead['base']}"
     peer_tag = f"${peer['base']}"
     btc = scan["btc"]
+    macro = scan.get("macro_onchain")
     btc_px = format_trader_price(btc["price"])
     btc_24h = format_trader_pct(float(btc["change_24h_pct"]), 1)
     btc_oi = format_compact_usd(btc.get("open_interest_usd"))
+    lead_px = format_trader_price(lead.get("price"))
+    intel_sentence = _build_intel_snippet(lead, macro)
 
-    seed_str = f"{scan['timestamp_utc'][:13]}:{lead['base']}:{mode}"
-    variant = int(hashlib.sha256(seed_str.encode("utf-8")).hexdigest(), 16) % 3
-
+    # Core headline metric depending on trigger mode
     if mode == "spot_1h":
         pct_1h = float(lead.get("change_1h_pct") or 0.0)
         pct_1h_str = format_trader_pct(pct_1h, 1)
-        lead_px = format_trader_price(lead.get("price"))
         lead_vol = format_compact_usd(lead.get("quote_vol_24h"))
         lead_24h = format_trader_pct(float(lead.get("change_24h_pct") or 0.0), 1)
-        is_up = pct_1h >= 0
-
         peer_1h = peer.get("change_1h_pct")
         peer_vol = format_compact_usd(peer.get("quote_vol_24h"))
         if peer_1h is not None:
             peer_clause = (
-                f"{peer_tag} is also active at {format_trader_pct(float(peer_1h), 1)} "
-                f"over the past hour on {peer_vol} in 24h turnover"
+                f"{peer_tag} moved {format_trader_pct(float(peer_1h), 1)} over the hour on {peer_vol} 24h turnover"
             )
         else:
             peer_clause = (
-                f"{peer_tag} sits near {format_trader_price(peer.get('price'))} "
-                f"with {format_compact_usd(peer.get('open_interest_usd'))} in perp OI"
+                f"{peer_tag} holds near {format_trader_price(peer.get('price'))} "
+                f"with {format_compact_usd(peer.get('open_interest_usd'))} perp OI"
             )
-
-        if is_up:
-            hooks = [
-                f"{lead_tag} just swung {pct_1h_str} in a single hour while $BTC stays steady near {btc_px} ({btc_24h} over 24h).",
-                f"Hourly momentum just spiked on {lead_tag} ({pct_1h_str} in 1h) even as $BTC trades quietly around {btc_px}.",
-                f"While $BTC holds a tight lane near {btc_px}, {lead_tag} broke away with a {pct_1h_str} hourly surge.",
-            ]
-            mechanism = (
-                "Concentrated hourly breakouts backed by eight-figure spot volume typically reflect "
-                "fast rotational liquidity chasing high-beta order books rather than broad major-pair expansion."
-            )
-            questions = [
-                f"Does {lead_tag} keep absorbing bids above {lead_px}, or cool off if $BTC stays flat and attention shifts to {peer_tag}? NFA.",
-                f"Follow-through spot demand on {lead_tag}, or a short-lived intraday spike while $BTC ranges near {btc_px}? NFA.",
-                f"Are you watching {lead_tag} for continuation or expecting mean reversion back toward {peer_tag} and $BTC pace? NFA.",
-            ]
-        else:
-            hooks = [
-                f"{lead_tag} dropped {pct_1h_str} in the past hour while $BTC remains comparatively steady near {btc_px}.",
-                f"Sharp hourly selling hit {lead_tag} ({pct_1h_str} in 1h) even as $BTC holds around {btc_px} ({btc_24h} 24h).",
-                f"A {pct_1h_str} hourly flush just hit {lead_tag}, diverging sharply from $BTC near {btc_px}.",
-            ]
-            mechanism = (
-                "Abrupt single-hour drawdowns on heavy turnover often point to rapid profit-taking or "
-                "thinning bid depth in higher-beta names while benchmark majors remain anchored."
-            )
-            questions = [
-                f"Will dip liquidity stabilize {lead_tag} around {lead_px}, or does volatility spill into {peer_tag} while $BTC holds {btc_px}? NFA.",
-                f"Healthy leverage reset on {lead_tag}, or deeper distribution ahead while $BTC sits near {btc_px}? NFA.",
-                f"Is {lead_tag} finding intraday footing here, or staying under pressure relative to {peer_tag} and $BTC? NFA.",
-            ]
-
-        extra_perp = ""
-        if lead.get("open_interest_usd") and lead.get("funding_8h_eq_pct") is not None:
-            extra_perp = (
-                f" Meanwhile, market perp funding on {lead_tag} reads "
-                f"{format_funding_hero(lead['funding_8h_eq_pct'])}/8h-eq on "
-                f"{format_compact_usd(lead['open_interest_usd'])} in perp OI."
-            )
-
         body = (
-            f"Binance Spot turnover on {lead_tag} reached {lead_vol} around {lead_px} "
-            f"({lead_24h} over 24h), while {peer_clause}.{extra_perp}"
+            f"Binance Spot turnover on {lead_tag} reached {lead_vol} near {lead_px} "
+            f"({lead_24h} over 24h), while {peer_clause}.{intel_sentence}"
         )
-        return f"{hooks[variant]}\n\n{body}\n\n{mechanism}\n\n{questions[variant]}"
-
-    # Perp Funding Mode
-    rate_8h = float(lead.get("funding_8h_eq_pct") or 0.0)
-    rate_1h = float(lead.get("funding_1h_pct") or 0.0)
-    rate_8h_str = f"{format_funding_hero(rate_8h)}/8h-eq"
-    rate_1h_str = f"{format_pct(rate_1h, 3)}/1h"
-    lead_oi = format_compact_usd(lead.get("open_interest_usd"))
-    lead_px = format_trader_price(lead.get("price"))
-    btc_f8 = btc.get("funding_8h_eq_pct")
-    btc_f8_str = (
-        f"{format_pct(float(btc_f8), 3)}/8h-eq" if btc_f8 is not None else "near flat"
-    )
-    is_neg = rate_8h < 0
-
-    peer_f8 = peer.get("funding_8h_eq_pct")
-    peer_oi = format_compact_usd(peer.get("open_interest_usd"))
-    if peer_f8 is not None and peer.get("open_interest_usd"):
-        same_sign = (float(peer_f8) < 0 and is_neg) or (float(peer_f8) > 0 and not is_neg)
-        verb = "also leans" if same_sign else "contrasts at"
-        peer_detail = (
-            f"{peer_tag} {verb} {format_funding_hero(peer_f8)}/8h-eq across {peer_oi} in perp OI"
-        )
+        signal_short = f"{pct_1h_str} in 1h"
     else:
-        peer_detail = (
-            f"{peer_tag} trades around {format_trader_price(peer.get('price'))} "
-            f"on {format_compact_usd(peer.get('quote_vol_24h'))} in 24h turnover"
+        rate_8h = float(lead.get("funding_8h_eq_pct") or 0.0)
+        rate_1h = float(lead.get("funding_1h_pct") or 0.0)
+        rate_8h_str = f"{format_funding_hero(rate_8h)}/8h-eq"
+        rate_1h_str = f"{format_pct(rate_1h, 3)}/1h"
+        lead_oi = format_compact_usd(lead.get("open_interest_usd"))
+        btc_f8 = btc.get("funding_8h_eq_pct")
+        btc_f8_str = (
+            f"{format_pct(float(btc_f8), 3)}/8h-eq" if btc_f8 is not None else "near flat"
         )
+        peer_f8 = peer.get("funding_8h_eq_pct")
+        peer_oi = format_compact_usd(peer.get("open_interest_usd"))
+        if peer_f8 is not None and peer.get("open_interest_usd"):
+            same_sign = (float(peer_f8) < 0 and rate_8h < 0) or (
+                float(peer_f8) > 0 and rate_8h > 0
+            )
+            verb = "also leans" if same_sign else "contrasts at"
+            peer_detail = (
+                f"{peer_tag} {verb} {format_funding_hero(peer_f8)}/8h-eq on {peer_oi} OI"
+            )
+        else:
+            peer_detail = (
+                f"{peer_tag} trades near {format_trader_price(peer.get('price'))} "
+                f"on {format_compact_usd(peer.get('quote_vol_24h'))} 24h turnover"
+            )
+        spot_note = (
+            f" ({format_compact_usd(lead['quote_vol_24h'])} Binance Spot vol)"
+            if lead.get("quote_vol_24h")
+            else ""
+        )
+        body = (
+            f"Bitcoin prints {btc_f8_str} across {btc_oi} perp OI ({btc_24h} 24h), "
+            f"while {lead_tag} sits at {rate_1h_str} around {lead_px} on {lead_oi} OI{spot_note} "
+            f"and {peer_detail}.{intel_sentence}"
+        )
+        signal_short = f"{rate_8h_str} market perp funding"
 
-    if is_neg:
-        hooks = [
-            f"{lead_tag} shorts are paying a steep {rate_8h_str} in market perp funding while $BTC holds calm near {btc_px}.",
-            f"Short positioning on {lead_tag} just stretched to {rate_8h_str} in market perp funding as $BTC trades steady at {btc_px}.",
-            f"Deep negative market perp funding ({rate_8h_str}) just flared on {lead_tag} while $BTC sits balanced around {btc_px}.",
-        ]
-        mechanism = (
-            "Elevated negative carry alongside active open interest signals crowded downside positioning "
-            "in thinner altcoin contracts, where modest spot demand can trigger sharp basis repricing."
-        )
-        questions = [
+    # 14 distinct regime-aware templates (Hook + Objective Mechanism + A/B Question)
+    templates: dict[str, tuple[str, str, str]] = {
+        "slb_1": (
+            f"{lead_tag} broke out ({signal_short}) on heavy buyer aggression while $BTC stays steady near {btc_px}.",
+            "Sustained taker buying paired with expanding hourly turnover usually reflects genuine spot demand stepping up the book rather than thin-liquidity noise.",
+            f"Does {lead_tag} hold above {lead_px} as spot bids rotate in, or cool off while $BTC and {peer_tag} lag? NFA.",
+        ),
+        "slb_2": (
+            f"Spot buyers just took control of {lead_tag} ({signal_short}) even as $BTC trades quietly around {btc_px}.",
+            "When aggressive spot volume spikes alongside positive taker balance while majors consolidate, liquidity is typically rotating selectively into high-beta leaders.",
+            f"Follow-through breakout on {lead_tag}, or an intraday volume climax before attention rotates to {peer_tag} and $BTC? NFA.",
+        ),
+        "slb_3": (
+            f"Aggressive spot flow propelled {lead_tag} ({signal_short}) away from $BTC near {btc_px} ({btc_24h} 24h).",
+            "High taker-buy dominance backed by multi-million turnover separates real spot accumulation from leverage-only wicks, though elevated pace needs follow-through bids.",
+            f"Are buyers defending {lead_tag} around {lead_px}, or taking quick profits relative to {peer_tag} and $BTC? NFA.",
+        ),
+        "ssq_1": (
+            f"{lead_tag} is squeezing higher ({signal_short}) against crowded shorts while $BTC anchors near {btc_px}.",
+            "Rising spot prints into negative carry or shrinking open interest point to forced short covering driving sharp repricing across thinner altcoin order books.",
+            f"Does real spot demand sustain {lead_tag} after shorts clear, or does momentum fade once funding resets near {peer_tag} and $BTC? NFA.",
+        ),
+        "ssq_2": (
+            f"Short-cover pressure just accelerated on {lead_tag} ({signal_short}) while $BTC holds a calm lane at {btc_px}.",
+            "When bears pay steep carry into upward price momentum, mechanical buybacks can amplify volatility quickly until positioning normalizes.",
+            f"Watching {lead_tag} for a sustained squeeze above {lead_px}, or expecting a post-unwind pullback toward $BTC and {peer_tag} pace? NFA.",
+        ),
+        "csh_1": (
+            f"{lead_tag} shorts are paying steep carry ({signal_short}) while $BTC holds calm near {btc_px}.",
+            "Heavy negative carry alongside meaningful open interest signals crowded downside positioning in thinner altcoin contracts, where modest spot bids can force abrupt basis repricing.",
             f"Crowded short unwind setup on {lead_tag}, or does heavy carry pay off if $BTC softens and drags {peer_tag}? NFA.",
-            f"Do {lead_tag} shorts get squeezed by funding carry, or hold firm while $BTC ranges near {btc_px}? NFA.",
-            f"Watching {lead_tag} and {peer_tag} for a funding reset, or expecting spot weakness to validate shorts? NFA.",
-        ]
-    else:
-        hooks = [
-            f"{lead_tag} longs are paying an elevated {rate_8h_str} in market perp funding while $BTC holds calm near {btc_px}.",
-            f"Long leverage on {lead_tag} just pushed market perp funding to {rate_8h_str} as $BTC stays anchored at {btc_px}.",
-            f"Heavy positive market perp funding ({rate_8h_str}) just appeared on {lead_tag} while $BTC trades steadily near {btc_px}.",
-        ]
-        mechanism = (
-            "Paying steep positive carry while majors remain balanced points to aggressive leveraged "
-            "long chasing in smaller-cap perps, leaving positioning sensitive if spot momentum cools."
-        )
-        questions = [
-            f"Does spot demand sustain {lead_tag} above {lead_px}, or do crowded longs unwind while $BTC and {peer_tag} stay measured? NFA.",
-            f"Real breakout conviction on {lead_tag}, or overheated perp leverage ready to cool near {btc_px} $BTC? NFA.",
-            f"Can {lead_tag} keep paying {rate_8h_str}, or does funding normalize before {peer_tag} catches a bid? NFA.",
-        ]
+        ),
+        "csh_2": (
+            f"Downside leverage is getting crowded on {lead_tag} ({signal_short}) as $BTC trades steadily at {btc_px}.",
+            "Sustained negative perp funding while major pairs remain balanced shows bearish conviction clustering in a single contract, raising two-way volatility risk around funding intervals.",
+            f"Do {lead_tag} shorts hold their nerve through carry costs, or unwind first while $BTC and {peer_tag} stay measured? NFA.",
+        ),
+        "csh_3": (
+            f"Steep negative funding just flared on {lead_tag} ({signal_short}) even as $BTC sits balanced around {btc_px}.",
+            "Paying heavy hourly carry to stay short requires timely spot weakness; without follow-through selling, skewed derivatives positioning often snaps back toward neutral.",
+            f"Will spot pressure validate {lead_tag} shorts, or trigger a funding reset ahead of {peer_tag} and $BTC? NFA.",
+        ),
+        "ovl_1": (
+            f"{lead_tag} longs are paying elevated carry ({signal_short}) while $BTC holds calm near {btc_px}.",
+            "Steep positive funding in mid-cap contracts while majors stay flat indicates leveraged long crowding, leaving positioning vulnerable if spot turnover slows.",
+            f"Can spot bids sustain {lead_tag} above {lead_px}, or do overheated longs flush while $BTC and {peer_tag} remain steady? NFA.",
+        ),
+        "ovl_2": (
+            f"Leveraged long appetite just surged on {lead_tag} ({signal_short}) as $BTC anchors near {btc_px}.",
+            "When perpetual funding runs far hotter than benchmark majors, upside continuation depends heavily on fresh spot volume absorbing ongoing carry pressure.",
+            f"Real breakout conviction on {lead_tag}, or crowded long leverage due for a reset relative to {peer_tag} and $BTC? NFA.",
+        ),
+        "dst_1": (
+            f"{lead_tag} pushed sharply higher ({signal_short}), yet taker orderflow shows sellers absorbing into strength near {btc_px} $BTC.",
+            "Large rallies paired with sub-50% taker buy share often highlight passive supply meeting late momentum bids, raising short-term mean-reversion risk.",
+            f"Can {lead_tag} chew through overhead supply at {lead_px}, or stall out while liquidity shifts toward {peer_tag} and $BTC? NFA.",
+        ),
+        "dst_2": (
+            f"Watch the flow divergence on {lead_tag} ({signal_short}): price extended fast even as $BTC holds {btc_px} and net taker buying lags.",
+            "When price runs ahead of aggressive spot buying, order books can thin quickly if momentum buyers step back and early entries lock in gains.",
+            f"Healthy consolidation above {lead_px} for {lead_tag}, or distribution risk creeping in next to $BTC and {peer_tag}? NFA.",
+        ),
+        "rot_1": (
+            f"{lead_tag} just broke away ({signal_short}) while $BTC keeps a tight range near {btc_px}.",
+            "Isolated intraday moves on solid turnover point to selective trader rotation across altcoin order books rather than broad market-wide repricing.",
+            f"Does {lead_tag} stay in play around {lead_px}, or fade back once attention rotates toward {peer_tag} and $BTC? NFA.",
+        ),
+        "rot_2": (
+            f"Intraday volatility just concentrated in {lead_tag} ({signal_short}) even as $BTC sits steady at {btc_px}.",
+            "Fast single-name swings against calm major pairs typically test whether real two-way liquidity sticks beyond the initial impulse bar.",
+            f"Tracking {lead_tag} for continuation here, or expecting volatility to cool back toward $BTC and {peer_tag}? NFA.",
+        ),
+    }
 
-    spot_note = ""
-    if lead.get("quote_vol_24h"):
-        spot_note = f" ({format_compact_usd(lead['quote_vol_24h'])} in Binance Spot 24h vol)"
-
-    body = (
-        f"Bitcoin funding sits at {btc_f8_str} across {btc_oi} in perp OI ({btc_24h} 24h). "
-        f"On the altcoin side, {lead_tag} prints {rate_1h_str} around {lead_px} on {lead_oi} OI{spot_note}, "
-        f"while {peer_detail}."
-    )
-    return f"{hooks[variant]}\n\n{body}\n\n{mechanism}\n\n{questions[variant]}"
+    hook, mechanism, question = templates.get(template_id, templates["rot_1"])
+    return f"{hook}\n\n{body}\n\n{mechanism}\n\n{question}"
 
 
 def run_compliance_check(draft_md_path: str) -> tuple[bool, str]:
@@ -1108,7 +1236,6 @@ def run_compliance_check(draft_md_path: str) -> tuple[bool, str]:
 
 
 def publish_to_square(text: str, image_path: str) -> tuple[str, str]:
-    """Publish image post using existing square-post/scripts/post-image.mjs."""
     if not os.environ.get("BINANCE_SQUARE_OPENAPI_KEY"):
         raise RuntimeError("Missing environment variable BINANCE_SQUARE_OPENAPI_KEY.")
 
@@ -1137,7 +1264,6 @@ def publish_to_square(text: str, image_path: str) -> tuple[str, str]:
 
 
 def send_telegram_alert(message: str) -> bool:
-    """Send a concise alert via Telegram Bot API if secrets are present."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
@@ -1167,18 +1293,17 @@ def send_telegram_alert(message: str) -> bool:
             print(f"[WARN] Telegram alert returned HTTP {status}.", file=sys.stderr)
             return False
     except Exception as exc:
-        # Never leak bot token in exception strings
         safe_err = str(exc).replace(token, "***")
         print(f"[WARN] Telegram alert failed (non-fatal): {safe_err}", file=sys.stderr)
         return False
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Tier 4: Binance Square Anomaly Radar")
+    parser = argparse.ArgumentParser(description="Tier 4: Binance Square Anomaly Radar v3")
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Run scan, chart render, and compliance check without publishing or mutating state.",
+        help="Run scan, orderflow/macro enrichment, chart render, and compliance check without publishing.",
     )
     parser.add_argument(
         "--force",
@@ -1197,7 +1322,6 @@ def main() -> None:
     state = load_state(state_path, today_utc)
     pub_ctx = scan_published_context(now)
 
-    # 1. Check daily cap (max 2/day UTC)
     daily_count = int(state.get("daily_count") or 0)
     if daily_count >= MAX_DAILY_ANOMALIES and not args.force:
         print(
@@ -1205,7 +1329,6 @@ def main() -> None:
         )
         sys.exit(0)
 
-    # 2. Check 90-minute spacing across anomaly_state.json and queue/published/
     latest_times = [
         dt
         for dt in (
@@ -1227,7 +1350,6 @@ def main() -> None:
                 sys.exit(0)
             print(f"[DRY-RUN --force] Bypassing spacing lock: {msg}")
 
-    # 3. Scan live markets
     scan = scan_market_anomalies(now)
     triggered = scan["triggered"]
 
@@ -1265,7 +1387,6 @@ def main() -> None:
             print("[SKIP] Exiting cleanly without publishing.")
             sys.exit(0)
 
-        # --dry-run --force fallback: pick top current mover/funding leader to test full pipeline
         if scan["spot_1h_ranked"]:
             lead = scan["spot_1h_ranked"][0]
             mode = "spot_1h"
@@ -1280,12 +1401,16 @@ def main() -> None:
             f"{lead['base']} (mode={mode})"
         )
 
-    # 4. Select secondary peer & generate Discover post + Minimal Swiss Card HTML
     peer, cashtags = choose_secondary_peer(lead, scan, pub_ctx["recent_12h_tag_sets"])
-    post_text = build_discover_post(lead, peer, scan, mode)
+    enrich_with_intelligence(lead, peer, scan, now)
+
+    regime = (lead.get("orderflow") or {}).get("regime") or "ACTIVE_ROTATION"
+    seed_str = f"{scan['timestamp_utc'][:13]}:{lead['base']}:{mode}:{regime}"
+    template_id = select_template_id(regime, state, now, seed_str)
+
+    post_text = build_discover_post(lead, peer, scan, mode, template_id)
     chart_html = build_anomaly_chart_html(lead, scan, mode)
 
-    # 5. Render 2400x1350px PNG & run compliance_check.py
     if args.dry_run:
         logs_dir = os.path.join(REPO_ROOT, "logs")
         os.makedirs(logs_dir, exist_ok=True)
@@ -1312,8 +1437,12 @@ def main() -> None:
             sys.exit(1 if args.dry_run else 0)
 
         if args.dry_run:
-            print("\n=== DRY-RUN ANOMALY RADAR PREVIEW ===")
-            print(f"Lead: {lead['base']} | Peer: {peer['base']} | Mode: {mode}")
+            print("\n=== DRY-RUN ANOMALY RADAR v3 PREVIEW ===")
+            print(
+                f"Lead: {lead['base']} | Peer: {peer['base']} | Mode: {mode} | "
+                f"Regime: {regime} | Template: {template_id}"
+            )
+            print(f"Orderflow: {json.dumps(lead.get('orderflow') or {})}")
             print(f"Cashtags: {', '.join(cashtags)}")
             print(f"Draft saved: {draft_md_path}")
             print(f"Chart saved: {chart_png_path}")
@@ -1323,13 +1452,10 @@ def main() -> None:
             print("[DRY-RUN COMPLETE] Skipped Binance Square publish, Telegram, and state update.")
             sys.exit(0)
 
-        # 6. Publish to Binance Square
         post_id, post_url = publish_to_square(post_text, chart_png_path)
         pub_utc = iso_utc(utc_now())
         print(f"[SUCCESS] Published Anomaly Radar post -> ID: {post_id} | Link: {post_url}")
 
-        # 7. Archive to queue/published/anomaly_YYYY-MM-DD_HHMM_<symbol>.{md,png}
-        # Note: 'anomaly_' prefix intentionally preserves Tier 3's YYYY-MM-DD_*.md 3/day cap!
         vn_tz = datetime.timezone(datetime.timedelta(hours=7))
         now_vn = now.astimezone(vn_tz)
         slug = f"anomaly_{now_vn.strftime('%Y-%m-%d_%H%M')}_{lead['base'].lower()}"
@@ -1344,20 +1470,18 @@ def main() -> None:
             f"Published-At-UTC: {pub_utc}\n"
             f"Post-ID: {post_id}\n"
             f"Post-URL: {post_url}\n"
-            f"Tier: Anomaly-Radar ({mode})\n"
+            f"Tier: Anomaly-Radar ({mode} / {regime} / {template_id})\n"
         )
         with open(dest_md, "w", encoding="utf-8") as fh:
             fh.write(archive_md)
         shutil.copy2(chart_png_path, dest_png)
         print(f"[SUCCESS] Archived to {os.path.relpath(dest_md, REPO_ROOT)}")
 
-        # 8. Update data/anomaly_state.json
         state["date_utc"] = today_utc
         state["daily_count"] = daily_count + 1
         state["last_post_utc"] = pub_utc
         cooldowns = state.get("coin_cooldowns") or {}
         cooldowns[lead["base"]] = pub_utc
-        # Prune expired cooldown entries (>48h)
         pruned_cooldowns = {}
         for k, v in cooldowns.items():
             ts = parse_iso_utc(v)
@@ -1365,12 +1489,25 @@ def main() -> None:
                 pruned_cooldowns[k] = v
         state["coin_cooldowns"] = pruned_cooldowns
 
+        # Update 48h template anti-repetition history (keep last 72h)
+        tpl_cutoff = now - datetime.timedelta(hours=72)
+        tpl_hist = [
+            entry
+            for entry in (state.get("template_history") or [])
+            if isinstance(entry, dict)
+            and (parse_iso_utc(entry.get("used_at_utc")) or now) >= tpl_cutoff
+        ]
+        tpl_hist.append({"id": template_id, "used_at_utc": pub_utc})
+        state["template_history"] = tpl_hist[-40:]
+
         history = state.get("history") or []
         history.append(
             {
                 "published_at_utc": pub_utc,
                 "coin": lead["base"],
                 "mode": mode,
+                "regime": regime,
+                "template_id": template_id,
                 "cashtags": cashtags,
                 "post_id": post_id,
                 "post_url": post_url,
@@ -1381,15 +1518,14 @@ def main() -> None:
         save_state(state_path, state)
         print(f"[SUCCESS] Updated {os.path.relpath(state_path, REPO_ROOT)}")
 
-        # 9. Notify Telegram (if configured)
         metric_summary = (
             f"1h: {format_pct(lead.get('change_1h_pct'), 2)} | 24h Vol: {format_compact_usd(lead.get('quote_vol_24h'))}"
             if mode == "spot_1h"
             else f"Funding 8h-eq: {format_funding_hero(lead.get('funding_8h_eq_pct'))} | OI: {format_compact_usd(lead.get('open_interest_usd'))}"
         )
         tg_msg = (
-            f"🚨 Anomaly Radar Published ({state['daily_count']}/{MAX_DAILY_ANOMALIES} UTC)\n"
-            f"Coin: ${lead['base']} ({mode})\n"
+            f"🚨 Anomaly Radar v3 Published ({state['daily_count']}/{MAX_DAILY_ANOMALIES} UTC)\n"
+            f"Coin: ${lead['base']} ({regime})\n"
             f"Signal: {metric_summary}\n"
             f"Link: {post_url}"
         )

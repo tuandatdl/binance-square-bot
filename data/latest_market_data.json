@@ -1,155 +1,340 @@
 {
-  "timestamp_utc": "2026-12-29T09:35:38Z",
-  "timestamp_vn": "2026-12-29T16:35:38+07:00",
+  "timestamp_utc": "2026-12-29T09:50:58Z",
+  "timestamp_vn": "2026-12-29T16:50:58+07:00",
   "spot_source": "Binance Spot Public Data (data-api.binance.vision)",
   "futures_source": "Hyperliquid Perpetuals (api.hyperliquid.xyz, 1h funding)",
+  "macro_onchain": {
+    "fetched_at_utc": "2026-12-29T09:51:00Z",
+    "fear_greed": {
+      "value": 12,
+      "classification": "Extreme Fear",
+      "delta_1d": -1
+    },
+    "stablecoins": {
+      "total_mcap_usd": 281154107324.7,
+      "stablecoin_7d_change_usd": -152491255.3,
+      "stablecoin_7d_change_pct": -0.05
+    },
+    "dex_volume": {
+      "dex_vol_24h_usd": 6212668512.94,
+      "dex_vol_change_1d_pct": 42.03
+    }
+  },
   "major_pairs": [
     {
       "symbol": "BTCUSDT",
-      "price": 48753.71,
-      "priceChangePercent": 0.823,
-      "quoteVolume": 924089395.28,
+      "price": 48671.06,
+      "priceChangePercent": 0.661,
+      "quoteVolume": 923538970.05,
       "lastFundingRatePercent": 0.00125,
       "lastFundingRateFormatted": "+0.00125%/1h",
       "fundingInterval": "1h",
       "fundingRate8hEquivPercent": 0.01,
-      "openInterestUsd": 2539447215.82,
-      "futuresQuoteVolume": 2490030213.08
+      "openInterestUsd": 2533442596.77,
+      "futuresQuoteVolume": 2485470622.08,
+      "orderflow": {
+        "taker_buy_pct_24h": 51.39,
+        "taker_buy_pct_1h": 49.58,
+        "vol_spike_ratio": 0.63,
+        "change_1h_pct": -0.04,
+        "range_pos_24h_pct": 47.8,
+        "is_7d_high_breakout": null,
+        "dist_from_7d_high_pct": null,
+        "oi_delta_1h_pct": null,
+        "oi_delta_4h_pct": null,
+        "regime": "ACTIVE_ROTATION"
+      }
     },
     {
       "symbol": "ETHUSDT",
-      "price": 1561.9,
-      "priceChangePercent": 1.645,
-      "quoteVolume": 361306602.79,
+      "price": 1558.77,
+      "priceChangePercent": 1.423,
+      "quoteVolume": 361621405.6,
       "lastFundingRatePercent": 0.00125,
       "lastFundingRateFormatted": "+0.00125%/1h",
       "fundingInterval": "1h",
       "fundingRate8hEquivPercent": 0.01,
-      "openInterestUsd": 1020117515.72,
-      "futuresQuoteVolume": 464601550.2
+      "openInterestUsd": 1018412927.76,
+      "futuresQuoteVolume": 461081364.04,
+      "orderflow": {
+        "taker_buy_pct_24h": 51.28,
+        "taker_buy_pct_1h": 46.06,
+        "vol_spike_ratio": 0.38,
+        "change_1h_pct": -0.11,
+        "range_pos_24h_pct": 51.4,
+        "is_7d_high_breakout": null,
+        "dist_from_7d_high_pct": null,
+        "oi_delta_1h_pct": null,
+        "oi_delta_4h_pct": null,
+        "regime": "ACTIVE_ROTATION"
+      }
     },
     {
       "symbol": "SOLUSDT",
-      "price": 59.89,
-      "priceChangePercent": 1.785,
-      "quoteVolume": 89280018.41,
+      "price": 59.82,
+      "priceChangePercent": 1.735,
+      "quoteVolume": 89354888.11,
       "lastFundingRatePercent": 0.00125,
       "lastFundingRateFormatted": "+0.00125%/1h",
       "fundingInterval": "1h",
       "fundingRate8hEquivPercent": 0.01,
-      "openInterestUsd": 292066851.49,
-      "futuresQuoteVolume": 68963204.86
+      "openInterestUsd": 291673564.21,
+      "futuresQuoteVolume": 69003245.18,
+      "orderflow": {
+        "taker_buy_pct_24h": null,
+        "taker_buy_pct_1h": null,
+        "vol_spike_ratio": null,
+        "change_1h_pct": null,
+        "range_pos_24h_pct": null,
+        "is_7d_high_breakout": null,
+        "dist_from_7d_high_pct": null,
+        "oi_delta_1h_pct": null,
+        "oi_delta_4h_pct": null,
+        "regime": "ACTIVE_ROTATION"
+      }
     },
     {
       "symbol": "BNBUSDT",
-      "price": 463.1,
-      "priceChangePercent": 1.512,
-      "quoteVolume": 27075492.05,
+      "price": 462.6,
+      "priceChangePercent": 1.447,
+      "quoteVolume": 27118326.4,
       "lastFundingRatePercent": 0.00125,
       "lastFundingRateFormatted": "+0.00125%/1h",
       "fundingInterval": "1h",
       "fundingRate8hEquivPercent": 0.01,
-      "openInterestUsd": 19563552.88,
-      "futuresQuoteVolume": 1884925.3
+      "openInterestUsd": 19532031.73,
+      "futuresQuoteVolume": 1888476.64,
+      "orderflow": {
+        "taker_buy_pct_24h": null,
+        "taker_buy_pct_1h": null,
+        "vol_spike_ratio": null,
+        "change_1h_pct": null,
+        "range_pos_24h_pct": null,
+        "is_7d_high_breakout": null,
+        "dist_from_7d_high_pct": null,
+        "oi_delta_1h_pct": null,
+        "oi_delta_4h_pct": null,
+        "regime": "ACTIVE_ROTATION"
+      }
     }
   ],
   "top_spot_movers": [
     {
       "symbol": "BANKUSDT",
-      "price": 0.022,
-      "priceChangePercent": 38.365,
-      "quoteVolume": 21510417.4
+      "price": 0.0222,
+      "priceChangePercent": 36.196,
+      "quoteVolume": 21376124.81,
+      "orderflow": {
+        "taker_buy_pct_24h": 50.38,
+        "taker_buy_pct_1h": 45.28,
+        "vol_spike_ratio": 0.82,
+        "change_1h_pct": -0.45,
+        "range_pos_24h_pct": 58.5,
+        "is_7d_high_breakout": true,
+        "dist_from_7d_high_pct": 5.24,
+        "oi_delta_1h_pct": null,
+        "oi_delta_4h_pct": null,
+        "regime": "ACTIVE_ROTATION"
+      }
     },
     {
       "symbol": "HOMEUSDT",
-      "price": 0.01338,
-      "priceChangePercent": 35.976,
-      "quoteVolume": 73066414.76
+      "price": 0.0133,
+      "priceChangePercent": 34.752,
+      "quoteVolume": 73122757.89,
+      "orderflow": {
+        "taker_buy_pct_24h": 48.96,
+        "taker_buy_pct_1h": 51.33,
+        "vol_spike_ratio": 0.51,
+        "change_1h_pct": 3.83,
+        "range_pos_24h_pct": 51.6,
+        "is_7d_high_breakout": false,
+        "dist_from_7d_high_pct": -20.69,
+        "oi_delta_1h_pct": null,
+        "oi_delta_4h_pct": null,
+        "regime": "DISTRIBUTION_RISK"
+      }
     },
     {
       "symbol": "FRAXUSDT",
-      "price": 0.292,
-      "priceChangePercent": -22.133,
-      "quoteVolume": 17595233.42
+      "price": 0.2917,
+      "priceChangePercent": -21.67,
+      "quoteVolume": 17696877.45,
+      "orderflow": {
+        "taker_buy_pct_24h": 48.8,
+        "taker_buy_pct_1h": 46.3,
+        "vol_spike_ratio": 0.63,
+        "change_1h_pct": 0.45,
+        "range_pos_24h_pct": 2.5,
+        "is_7d_high_breakout": false,
+        "dist_from_7d_high_pct": -52.0,
+        "oi_delta_1h_pct": null,
+        "oi_delta_4h_pct": null,
+        "regime": "ACTIVE_ROTATION"
+      }
     },
     {
       "symbol": "PUMPUSDT",
-      "price": 0.003454,
-      "priceChangePercent": 12.398,
-      "quoteVolume": 19889817.2
+      "price": 0.003457,
+      "priceChangePercent": 13.381,
+      "quoteVolume": 19770052.29,
+      "orderflow": {
+        "taker_buy_pct_24h": 48.54,
+        "taker_buy_pct_1h": 57.15,
+        "vol_spike_ratio": 0.37,
+        "change_1h_pct": 0.2,
+        "range_pos_24h_pct": 77.7,
+        "is_7d_high_breakout": false,
+        "dist_from_7d_high_pct": -3.17,
+        "oi_delta_1h_pct": null,
+        "oi_delta_4h_pct": null,
+        "regime": "ACTIVE_ROTATION"
+      }
     },
     {
       "symbol": "SOXLBUSDT",
-      "price": 39.27,
-      "priceChangePercent": 9.326,
-      "quoteVolume": 45698379.73
+      "price": 38.75,
+      "priceChangePercent": 7.639,
+      "quoteVolume": 47763129.06,
+      "orderflow": {
+        "taker_buy_pct_24h": 51.64,
+        "taker_buy_pct_1h": 74.14,
+        "vol_spike_ratio": 1.93,
+        "change_1h_pct": -3.05,
+        "range_pos_24h_pct": 66.1,
+        "is_7d_high_breakout": false,
+        "dist_from_7d_high_pct": -11.83,
+        "oi_delta_1h_pct": null,
+        "oi_delta_4h_pct": null,
+        "regime": "ACTIVE_ROTATION"
+      }
     }
   ],
   "top_futures_funding": [
     {
       "asset": "INIT",
       "symbol": "INIT-PERP",
-      "markPrice": 0.22054,
-      "lastFundingRatePercent": -0.172474,
-      "lastFundingRateFormatted": "-0.17247%/1h",
+      "markPrice": 0.21922,
+      "lastFundingRatePercent": -0.242446,
+      "lastFundingRateFormatted": "-0.24245%/1h",
       "fundingInterval": "1h",
-      "fundingRate8hEquivPercent": -1.379791,
-      "fundingRate8hEquivFormatted": "-1.3798%/8h-eq",
+      "fundingRate8hEquivPercent": -1.939571,
+      "fundingRate8hEquivFormatted": "-1.9396%/8h-eq",
       "direction": "negative",
-      "quoteVolume": 2191949.24,
-      "openInterestUsd": 1088621.17
+      "quoteVolume": 2162872.35,
+      "openInterestUsd": 1083993.36,
+      "orderflow": {
+        "taker_buy_pct_24h": 49.24,
+        "taker_buy_pct_1h": 35.14,
+        "vol_spike_ratio": 0.32,
+        "change_1h_pct": -0.09,
+        "range_pos_24h_pct": 15.6,
+        "is_7d_high_breakout": null,
+        "dist_from_7d_high_pct": null,
+        "oi_delta_1h_pct": null,
+        "oi_delta_4h_pct": null,
+        "regime": "CROWDED_SHORTS"
+      }
     },
     {
       "asset": "MEME",
       "symbol": "MEME-PERP",
       "markPrice": 0.000417,
-      "lastFundingRatePercent": -0.160928,
-      "lastFundingRateFormatted": "-0.16093%/1h",
+      "lastFundingRatePercent": -0.157192,
+      "lastFundingRateFormatted": "-0.15719%/1h",
       "fundingInterval": "1h",
-      "fundingRate8hEquivPercent": -1.287425,
-      "fundingRate8hEquivFormatted": "-1.2874%/8h-eq",
+      "fundingRate8hEquivPercent": -1.257532,
+      "fundingRate8hEquivFormatted": "-1.2575%/8h-eq",
       "direction": "negative",
-      "quoteVolume": 973674.81,
-      "openInterestUsd": 1040580.89
+      "quoteVolume": 989250.7,
+      "openInterestUsd": 1047219.41,
+      "orderflow": {
+        "taker_buy_pct_24h": 49.27,
+        "taker_buy_pct_1h": 49.49,
+        "vol_spike_ratio": 1.78,
+        "change_1h_pct": 1.94,
+        "range_pos_24h_pct": 88.1,
+        "is_7d_high_breakout": null,
+        "dist_from_7d_high_pct": null,
+        "oi_delta_1h_pct": null,
+        "oi_delta_4h_pct": null,
+        "regime": "SHORT_SQUEEZE"
+      }
     },
     {
       "asset": "HYPER",
       "symbol": "HYPER-PERP",
-      "markPrice": 0.035837,
-      "lastFundingRatePercent": -0.068389,
-      "lastFundingRateFormatted": "-0.06839%/1h",
+      "markPrice": 0.035853,
+      "lastFundingRatePercent": -0.070493,
+      "lastFundingRateFormatted": "-0.07049%/1h",
       "fundingInterval": "1h",
-      "fundingRate8hEquivPercent": -0.547115,
-      "fundingRate8hEquivFormatted": "-0.5471%/8h-eq",
+      "fundingRate8hEquivPercent": -0.563944,
+      "fundingRate8hEquivFormatted": "-0.5639%/8h-eq",
       "direction": "negative",
-      "quoteVolume": 543287.66,
-      "openInterestUsd": 108383.49
+      "quoteVolume": 541694.57,
+      "openInterestUsd": 108472.61,
+      "orderflow": {
+        "taker_buy_pct_24h": 48.75,
+        "taker_buy_pct_1h": 44.41,
+        "vol_spike_ratio": 0.17,
+        "change_1h_pct": 1.11,
+        "range_pos_24h_pct": 41.9,
+        "is_7d_high_breakout": null,
+        "dist_from_7d_high_pct": null,
+        "oi_delta_1h_pct": null,
+        "oi_delta_4h_pct": null,
+        "regime": "SHORT_SQUEEZE"
+      }
     },
     {
       "asset": "BIGTIME",
       "symbol": "BIGTIME-PERP",
-      "markPrice": 0.004446,
-      "lastFundingRatePercent": -0.027614,
-      "lastFundingRateFormatted": "-0.02761%/1h",
+      "markPrice": 0.004384,
+      "lastFundingRatePercent": -0.024862,
+      "lastFundingRateFormatted": "-0.02486%/1h",
       "fundingInterval": "1h",
-      "fundingRate8hEquivPercent": -0.220914,
-      "fundingRate8hEquivFormatted": "-0.2209%/8h-eq",
+      "fundingRate8hEquivPercent": -0.198893,
+      "fundingRate8hEquivFormatted": "-0.1989%/8h-eq",
       "direction": "negative",
-      "quoteVolume": 646919.45,
-      "openInterestUsd": 704801.32
+      "quoteVolume": 647729.81,
+      "openInterestUsd": 696128.07,
+      "orderflow": {
+        "taker_buy_pct_24h": 53.09,
+        "taker_buy_pct_1h": 61.92,
+        "vol_spike_ratio": 1.72,
+        "change_1h_pct": -1.57,
+        "range_pos_24h_pct": 50.0,
+        "is_7d_high_breakout": null,
+        "dist_from_7d_high_pct": null,
+        "oi_delta_1h_pct": null,
+        "oi_delta_4h_pct": null,
+        "regime": "ACTIVE_ROTATION"
+      }
     },
     {
       "asset": "GALA",
       "symbol": "GALA-PERP",
-      "markPrice": 0.000812,
-      "lastFundingRatePercent": -0.017954,
-      "lastFundingRateFormatted": "-0.01795%/1h",
+      "markPrice": 0.000814,
+      "lastFundingRatePercent": -0.019869,
+      "lastFundingRateFormatted": "-0.01987%/1h",
       "fundingInterval": "1h",
-      "fundingRate8hEquivPercent": -0.143634,
-      "fundingRate8hEquivFormatted": "-0.1436%/8h-eq",
+      "fundingRate8hEquivPercent": -0.158948,
+      "fundingRate8hEquivFormatted": "-0.1589%/8h-eq",
       "direction": "negative",
-      "quoteVolume": 437010.77,
-      "openInterestUsd": 792911.82
+      "quoteVolume": 434487.01,
+      "openInterestUsd": 795648.42,
+      "orderflow": {
+        "taker_buy_pct_24h": 45.84,
+        "taker_buy_pct_1h": 35.79,
+        "vol_spike_ratio": 0.32,
+        "change_1h_pct": 0.49,
+        "range_pos_24h_pct": 33.3,
+        "is_7d_high_breakout": null,
+        "dist_from_7d_high_pct": null,
+        "oi_delta_1h_pct": null,
+        "oi_delta_4h_pct": null,
+        "regime": "SHORT_SQUEEZE"
+      }
     }
   ]
 }

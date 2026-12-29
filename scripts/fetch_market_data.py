@@ -16,6 +16,18 @@ import time
 import urllib.error
 import urllib.request
 
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+from macro_onchain import fetch_macro_onchain  # noqa: E402
+from orderflow_engine import (  # noqa: E402
+    build_asset_orderflow_block,
+    fetch_spot_orderflow,
+    load_market_history,
+    update_market_history,
+)
+
 SPOT_24HR_URL = "https://data-api.binance.vision/api/v3/ticker/24hr"
 HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info"
 
@@ -324,11 +336,106 @@ def build_market_snapshot(spot_24hr, hl_payload) -> dict:
     vn_tz = datetime.timezone(datetime.timedelta(hours=7))
     now_vn = now_utc.astimezone(vn_tz)
 
+    # 4. Spot Orderflow (BTCUSDT, ETHUSDT + top 12 altcoin movers/funding spot pairs)
+    #    & 1d 7-day breakout check for top 5 altcoin spot movers
+    orderflow_symbols = ["BTCUSDT", "ETHUSDT"]
+    for item in top_spot_movers:
+        orderflow_symbols.append(item["symbol"])
+    for item in top_futures_funding:
+        sym = f"{item['asset']}USDT"
+        if sym in spot_map:
+            orderflow_symbols.append(sym)
+    for item in spot_candidates[5:12]:
+        orderflow_symbols.append(item["symbol"])
+
+    daily_breakout_targets = [item["symbol"] for item in top_spot_movers[:5]]
+    spot_orderflow_map = fetch_spot_orderflow(
+        orderflow_symbols,
+        daily_breakout_symbols=daily_breakout_targets,
+        max_symbols=14,
+        max_daily_symbols=5,
+    )
+
+    # Load prior 48h rolling snapshots BEFORE appending current snapshot
+    prior_snapshots = load_market_history()
+
+    for pair in major_pairs:
+        base_asset = pair["symbol"][:-4] if pair["symbol"].endswith("USDT") else pair["symbol"]
+        pair["orderflow"] = build_asset_orderflow_block(
+            base_asset=base_asset,
+            spot_symbol=pair["symbol"],
+            spot_orderflow_map=spot_orderflow_map,
+            snapshots=prior_snapshots,
+            now_utc=now_utc,
+            price_change_24h_pct=pair.get("priceChangePercent"),
+            funding_8h_eq_pct=pair.get("fundingRate8hEquivPercent"),
+            perp_oi_usd=pair.get("openInterestUsd"),
+        )
+
+    for mover in top_spot_movers:
+        base_asset = mover["symbol"][:-4] if mover["symbol"].endswith("USDT") else mover["symbol"]
+        perp = hl_perps.get(base_asset)
+        mover["orderflow"] = build_asset_orderflow_block(
+            base_asset=base_asset,
+            spot_symbol=mover["symbol"],
+            spot_orderflow_map=spot_orderflow_map,
+            snapshots=prior_snapshots,
+            now_utc=now_utc,
+            price_change_24h_pct=mover.get("priceChangePercent"),
+            funding_8h_eq_pct=perp.get("fundingRate8hEquivPercent") if perp else None,
+            perp_oi_usd=perp.get("openInterestUsd") if perp else None,
+        )
+
+    for fund in top_futures_funding:
+        asset = fund.get("asset", "")
+        spot_sym = f"{asset}USDT" if f"{asset}USDT" in spot_map else None
+        spot_pct_24h = (
+            to_float(spot_map[spot_sym].get("priceChangePercent")) if spot_sym else None
+        )
+        fund["orderflow"] = build_asset_orderflow_block(
+            base_asset=asset,
+            spot_symbol=spot_sym,
+            spot_orderflow_map=spot_orderflow_map,
+            snapshots=prior_snapshots,
+            now_utc=now_utc,
+            price_change_24h_pct=spot_pct_24h,
+            funding_8h_eq_pct=fund.get("fundingRate8hEquivPercent"),
+            perp_oi_usd=fund.get("openInterestUsd"),
+        )
+
+    # 5. Update rolling 48h history (data/market_history.json)
+    extra_history_assets = [
+        m["symbol"][:-4] for m in top_spot_movers if m["symbol"].endswith("USDT")
+    ] + [f.get("asset", "") for f in top_futures_funding]
+    try:
+        update_market_history(
+            now_utc=now_utc,
+            spot_map=spot_map,
+            hl_perps=hl_perps,
+            extra_assets=extra_history_assets,
+            write=True,
+        )
+    except Exception as exc:
+        print(f"[WARN] Failed to update market_history.json (non-fatal): {exc}", file=sys.stderr)
+
+    # 6. Macro & On-chain metrics (fault-isolated per source, never crashes pipeline)
+    try:
+        macro_onchain = fetch_macro_onchain()
+    except Exception as exc:
+        print(f"[WARN] Failed to fetch macro_onchain (non-fatal): {exc}", file=sys.stderr)
+        macro_onchain = {
+            "fetched_at_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "fear_greed": None,
+            "stablecoins": None,
+            "dex_volume": None,
+        }
+
     return {
         "timestamp_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "timestamp_vn": now_vn.strftime("%Y-%m-%dT%H:%M:%S+07:00"),
         "spot_source": SPOT_SOURCE_LABEL,
         "futures_source": FUTURES_SOURCE_LABEL,
+        "macro_onchain": macro_onchain,
         "major_pairs": major_pairs,
         "top_spot_movers": top_spot_movers,
         "top_futures_funding": top_futures_funding,
@@ -362,10 +469,15 @@ def main() -> None:
     print(
         f"Timestamp UTC: {snapshot['timestamp_utc']} | Timestamp VN: {snapshot['timestamp_vn']}"
     )
+    macro = snapshot.get("macro_onchain") or {}
+    fg = macro.get("fear_greed") or {}
+    sc = macro.get("stablecoins") or {}
     print(
         f"Summary: {len(snapshot['major_pairs'])} major pairs, "
         f"{len(snapshot['top_spot_movers'])} top spot movers, "
-        f"{len(snapshot['top_futures_funding'])} top futures funding pairs."
+        f"{len(snapshot['top_futures_funding'])} top futures funding pairs | "
+        f"F&G={fg.get('value')} ({fg.get('classification')}), "
+        f"Stablecoin 7d={sc.get('stablecoin_7d_change_usd')}."
     )
 
 

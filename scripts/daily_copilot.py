@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Daily Manual Copilot — Private Telegram Growth Briefing (12:30 UTC / 19:30 VN).
+"""Daily Manual Copilot v3 — Pro Market Intelligence Private Telegram Briefing.
 
-100% free pure-Python script (stdlib only, no paid LLM APIs, no Playwright):
-  1. Fetches live Binance Spot 24h (data-api.binance.vision) and Perpetual
-     Funding/OI (api.hyperliquid.xyz) market data.
+100% free pure-Python stdlib script (no paid LLM APIs, no Playwright):
+  1. Fetches live Binance Spot 24h (data-api.binance.vision), Perpetual
+     Funding/OI (api.hyperliquid.xyz), Spot Orderflow + 7D breakouts + 48h
+     rolling OI deltas (orderflow_engine.py), and Macro/On-chain + Binance
+     Opportunities (macro_onchain.py).
   2. Builds a 3-part ready-to-copy growth package:
-       - Part 1: Comment Hunter (Top 3 hottest altcoins x 2 sharp English
-         comments each, with live Binance Square post lookup + silent WAF
-         fallback to hashtag/search links).
-       - Part 2: 1 Manual Widget Post for tonight (balanced two-sided view +
-         exact Binance app Candle Chart Widget instructions).
-       - Part 3: CreatorPad USDC campaign check reminder.
+       - Part 1: Comment Hunter (Top 3 hottest altcoins x 2 sharp regime-aware
+         English comments each, weaving real Taker Buy %, Vol Spike, OI Delta,
+         7D Breakout, Fear & Greed, and Stablecoin 7d flow + live Square post
+         lookup with silent WAF fallback to hashtag/search links).
+       - Part 2: 1 Manual Widget Post for tonight (balanced two-sided view with
+         Orderflow/Macro context + exact Binance app Candle Chart Widget guide).
+       - Part 3: CreatorPad & Binance Opportunities (live CreatorPad / Write to
+         Earn / Launchpool / Megadrop announcements above the default link).
   3. Sends privately via Telegram Bot API (auto-splitting chunks <= 4000 chars),
      or saves locally to logs/daily_copilot_latest.md in --dry-run mode.
      Never commits drafts or exposes secrets.
@@ -24,7 +28,6 @@ import json
 import os
 import re
 import sys
-import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
@@ -42,12 +45,20 @@ from fetch_market_data import (  # noqa: E402
     request_json,
     to_float,
 )
+from macro_onchain import (  # noqa: E402
+    fetch_binance_opportunities,
+    fetch_macro_onchain,
+)
+from orderflow_engine import (  # noqa: E402
+    build_asset_orderflow_block,
+    fetch_spot_orderflow,
+    load_market_history,
+)
 
 CASHTAG_BASE_RE = re.compile(r"^[A-Z]{2,10}$")
 MAJOR_BASES = {"BTC", "ETH", "SOL", "BNB"}
 
 EXCLUDED_BASES = {
-    # Stablecoins & fiat/gold-pegged
     "USDT",
     "USDC",
     "FDUSD",
@@ -72,7 +83,6 @@ EXCLUDED_BASES = {
     "EURC",
     "PAXG",
     "XAUT",
-    # Wrapped & liquid-staked tokens
     "WBTC",
     "WETH",
     "WBETH",
@@ -99,7 +109,7 @@ EXCLUDED_BASES = {
 
 SPOT_MIN_VOL_USD = 10_000_000.0
 PERP_MIN_OI_USD = 500_000.0
-TELEGRAM_CHUNK_LIMIT = 3850  # safely below Telegram's 4096-char ceiling
+TELEGRAM_CHUNK_LIMIT = 3850
 
 
 def is_valid_altcoin(base: str) -> bool:
@@ -110,22 +120,26 @@ def is_valid_altcoin(base: str) -> bool:
     )
 
 
-def format_compact_usd(value: float | None) -> str:
+def format_compact_usd(value: float | None, signed: bool = False) -> str:
     if value is None:
         return "N/A"
-    v = abs(float(value))
-    sign = "-" if float(value) < 0 else ""
-    if v >= 1_000_000_000:
-        return f"{sign}${v / 1_000_000_000:.2f}B"
-    if v >= 100_000_000:
-        return f"{sign}${v / 1_000_000:.0f}M"
-    if v >= 10_000_000:
-        return f"{sign}${v / 1_000_000:.1f}M"
-    if v >= 1_000_000:
-        return f"{sign}${v / 1_000_000:.2f}M"
-    if v >= 1_000:
-        return f"{sign}${v / 1_000:.0f}K"
-    return f"{sign}${v:.0f}"
+    v = float(value)
+    abs_v = abs(v)
+    if signed:
+        sign = "+" if v > 0 else ("-" if v < 0 else "")
+    else:
+        sign = "-" if v < 0 else ""
+    if abs_v >= 1_000_000_000:
+        return f"{sign}${abs_v / 1_000_000_000:.2f}B"
+    if abs_v >= 100_000_000:
+        return f"{sign}${abs_v / 1_000_000:.0f}M"
+    if abs_v >= 10_000_000:
+        return f"{sign}${abs_v / 1_000_000:.1f}M"
+    if abs_v >= 1_000_000:
+        return f"{sign}${abs_v / 1_000_000:.2f}M"
+    if abs_v >= 1_000:
+        return f"{sign}${abs_v / 1_000:.0f}K"
+    return f"{sign}${abs_v:.0f}"
 
 
 def format_price(price: float | None) -> str:
@@ -226,7 +240,6 @@ def fetch_square_posts_for_symbol(symbol: str, limit: int = 2) -> list[dict[str,
             title_or_body = str(
                 item.get("title") or item.get("bodyTextOnly") or item.get("content") or ""
             ).strip()
-            # Prefer English ASCII-heavy posts with engagement
             if title_or_body:
                 ascii_ratio = sum(1 for ch in title_or_body if ord(ch) < 128) / max(
                     1, len(title_or_body)
@@ -257,7 +270,10 @@ def fetch_square_posts_for_symbol(symbol: str, limit: int = 2) -> list[dict[str,
 
 
 def collect_market_briefing() -> dict[str, Any]:
-    """Fetch live Spot 24h + Perpetual Futures data and select Top 3 hot altcoins + spotlight."""
+    """Fetch live Spot, Perps, Orderflow, Macro/On-chain, and Binance Opportunities."""
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    now_vn = now_utc.astimezone(datetime.timezone(datetime.timedelta(hours=7)))
+
     spot_24hr = request_json(SPOT_24HR_URL)
     if not isinstance(spot_24hr, list):
         print("[ERROR] Unexpected Binance Spot 24h payload.", file=sys.stderr)
@@ -307,7 +323,6 @@ def collect_market_briefing() -> dict[str, Any]:
 
     btc = spot_map["BTC"]
 
-    # Sort spot altcoins by momentum + liquidity heat
     spot_by_move = sorted(
         spot_alts,
         key=lambda x: (abs(x["change_24h_pct"]), x["quote_vol_24h"]),
@@ -319,7 +334,6 @@ def collect_market_briefing() -> dict[str, Any]:
         reverse=True,
     )
 
-    # Sort perp funding outliers (prefer coins with meaningful OI >= $500K)
     funding_alts: list[dict[str, Any]] = []
     for asset, perp in hl_perps.items():
         if not is_valid_altcoin(asset):
@@ -349,10 +363,6 @@ def collect_market_briefing() -> dict[str, Any]:
         reverse=True,
     )
 
-    # Pick Top 3 hottest distinct altcoins:
-    # Slot 1: #1 Spot Mover (big move + >= $10M vol)
-    # Slot 2: #2 Spot Mover (or highest-volume active mover)
-    # Slot 3: #1 Extreme Funding Outlier (if |8h-eq| >= 0.15%), else #3 Spot Mover
     top3: list[dict[str, Any]] = []
     picked_bases: set[str] = set()
 
@@ -383,32 +393,128 @@ def collect_market_briefing() -> dict[str, Any]:
             top3.append(candidate)
             picked_bases.add(candidate["base"])
 
-    # Pick the single best altcoin for the Manual Candle Chart Widget post tonight:
-    # Must have a live Binance Spot USDT pair (<SYMBOL>/USDT) and strong liquidity + move.
     spot_candidates_for_widget = [c for c in top3 if c.get("has_spot")] or spot_by_move[:3]
-    # Prefer high-liquidity mover (blend of |24h%| and log-scaled 24h volume)
     spotlight = max(
         spot_candidates_for_widget,
         key=lambda x: abs(float(x.get("change_24h_pct") or 0.0))
         * (1.0 + min(3.0, float(x.get("quote_vol_24h") or 0.0) / 30_000_000.0)),
     )
 
-    now_utc = datetime.datetime.now(datetime.timezone.utc)
-    now_vn = now_utc.astimezone(datetime.timezone(datetime.timedelta(hours=7)))
+    # Enrich BTC, Top 3, and Spotlight with real Spot Orderflow + 7D Breakout + 48h Rolling OI Deltas
+    of_symbols = ["BTCUSDT"]
+    daily_targets: list[str] = []
+    for rec in top3 + [spotlight]:
+        if rec.get("has_spot") and rec.get("symbol"):
+            of_symbols.append(rec["symbol"])
+            daily_targets.append(rec["symbol"])
+
+    of_map = fetch_spot_orderflow(
+        of_symbols,
+        daily_breakout_symbols=daily_targets,
+        max_symbols=8,
+        max_daily_symbols=4,
+    )
+    snapshots = load_market_history()
+
+    btc["orderflow"] = build_asset_orderflow_block(
+        base_asset="BTC",
+        spot_symbol="BTCUSDT",
+        spot_orderflow_map=of_map,
+        snapshots=snapshots,
+        now_utc=now_utc,
+        price_change_24h_pct=btc.get("change_24h_pct"),
+        funding_8h_eq_pct=btc.get("funding_8h_eq_pct"),
+        perp_oi_usd=btc.get("open_interest_usd"),
+    )
+
+    for rec in top3:
+        rec["orderflow"] = build_asset_orderflow_block(
+            base_asset=rec["base"],
+            spot_symbol=rec["symbol"] if rec.get("has_spot") else None,
+            spot_orderflow_map=of_map,
+            snapshots=snapshots,
+            now_utc=now_utc,
+            price_change_24h_pct=rec.get("change_24h_pct"),
+            funding_8h_eq_pct=rec.get("funding_8h_eq_pct"),
+            perp_oi_usd=rec.get("open_interest_usd"),
+        )
+    if "orderflow" not in spotlight:
+        spotlight["orderflow"] = build_asset_orderflow_block(
+            base_asset=spotlight["base"],
+            spot_symbol=spotlight["symbol"] if spotlight.get("has_spot") else None,
+            spot_orderflow_map=of_map,
+            snapshots=snapshots,
+            now_utc=now_utc,
+            price_change_24h_pct=spotlight.get("change_24h_pct"),
+            funding_8h_eq_pct=spotlight.get("funding_8h_eq_pct"),
+            perp_oi_usd=spotlight.get("open_interest_usd"),
+        )
+
+    # Fetch Macro/On-chain + Binance Opportunities (all fault-isolated)
+    try:
+        macro_onchain = fetch_macro_onchain()
+    except Exception:
+        macro_onchain = {"fear_greed": None, "stablecoins": None, "dex_volume": None}
+
+    try:
+        opportunities = fetch_binance_opportunities(max_items=3)
+    except Exception:
+        opportunities = []
 
     return {
         "timestamp_utc": now_utc.strftime("%Y-%m-%d %H:%M UTC"),
         "timestamp_vn": now_vn.strftime("%Y-%m-%d %H:%M VN"),
+        "day_ordinal": now_utc.date().toordinal(),
         "btc": btc,
         "top3": top3,
         "spotlight": spotlight,
+        "macro_onchain": macro_onchain,
+        "opportunities": opportunities,
     }
 
 
+def _flow_clause(coin: dict[str, Any]) -> str:
+    """Compact factual orderflow clause using only non-None fields."""
+    of = coin.get("orderflow") or {}
+    bits: list[str] = []
+    tb = of.get("taker_buy_pct_24h")
+    vs = of.get("vol_spike_ratio")
+    oi4 = of.get("oi_delta_4h_pct")
+    brk = of.get("is_7d_high_breakout")
+    if tb is not None:
+        bits.append(f"Taker Buy {tb:.0f}%")
+    if vs is not None:
+        bits.append(f"{vs:.1f}x hourly vol")
+    if brk is True:
+        bits.append("7D high breakout")
+    if oi4 is not None:
+        bits.append(f"4h OI {format_pct(oi4, 1)}")
+    return ", ".join(bits[:3])
+
+
+def _macro_short_note(macro: dict[str, Any] | None) -> str:
+    if not isinstance(macro, dict):
+        return ""
+    fg = macro.get("fear_greed") or {}
+    sc = macro.get("stablecoins") or {}
+    parts: list[str] = []
+    if fg.get("value") is not None and fg.get("classification"):
+        parts.append(f"Fear & Greed at {fg['value']} ({fg['classification']})")
+    if sc.get("stablecoin_7d_change_usd") is not None:
+        parts.append(
+            f"7d stablecoin supply {format_compact_usd(sc['stablecoin_7d_change_usd'], signed=True)}"
+        )
+    return " and ".join(parts)
+
+
 def build_comments_for_coin(
-    coin: dict[str, Any], btc: dict[str, Any], slot_index: int = 0
+    coin: dict[str, Any],
+    btc: dict[str, Any],
+    macro: dict[str, Any] | None,
+    slot_index: int = 0,
+    day_ordinal: int = 0,
 ) -> list[str]:
-    """Generate 2 sharp, data-backed English comments for a hot coin (pure Python)."""
+    """Generate 2 sharp, regime-aware English comments from a 12+ template bank."""
     tag = f"${coin['base']}"
     px = format_price(coin.get("price"))
     btc_px = format_price(btc.get("price"))
@@ -417,97 +523,156 @@ def build_comments_for_coin(
     vol_24h = coin.get("quote_vol_24h")
     f8 = coin.get("funding_8h_eq_pct")
     oi = coin.get("open_interest_usd")
+    of = coin.get("orderflow") or {}
+    regime = of.get("regime") or "ACTIVE_ROTATION"
+    flow_txt = _flow_clause(coin)
+    flow_suffix = f" ({flow_txt})" if flow_txt else ""
+    macro_note = _macro_short_note(macro)
+    macro_tail = f" Even with {macro_note}," if macro_note else ""
 
-    has_funding = f8 is not None and oi is not None and abs(float(f8)) >= 0.05
+    variant = (day_ordinal + slot_index) % 2
+    vol_str = format_compact_usd(vol_24h)
+    pct_str = format_pct(pct_24h, 1)
 
-    if coin.get("angle") == "funding_skew" and has_funding:
-        side = "shorts" if float(f8) < 0 else "longs"
-        opp = "squeeze" if float(f8) < 0 else "flush"
-        spot_clause = (
-            f" ({format_pct(pct_24h, 1)} on {format_compact_usd(vol_24h)} Binance Spot vol)"
-            if vol_24h is not None and pct_24h is not None
-            else ""
-        )
+    if regime == "SPOT_LED_BREAKOUT":
+        if variant == 0:
+            c1 = (
+                f"Clean spot-driven expansion on {tag} ({pct_str} in 24h) on {vol_str} Binance Spot volume near {px}{flow_suffix}. "
+                f"When buyers consistently lift offers while $BTC sits {btc_24h} around {btc_px}, momentum tends to be much stickier than thin-book pumps."
+            )
+            c2 = (
+                f"Real orderflow backing {tag} today{flow_suffix}.{macro_tail} "
+                f"selective liquidity is clearly chasing {tag} — key watch into US hours is whether hourly volume stays above average or fades into consolidation."
+            )
+        else:
+            c1 = (
+                f"Hard to ignore the spot tape on {tag}: {pct_str} around {px} with {vol_str} in 24h turnover{flow_suffix}. "
+                f"Contrasted with a calm $BTC ({btc_24h} near {btc_px}), this reads like active spot accumulation rather than a leverage wick."
+            )
+            c2 = (
+                f"Watching if {tag} can hold its breakout structure above {px} while orderflow stays buyer-led{flow_suffix}. "
+                f"Spot-backed leaders usually show their hand on the first shallow retest — tracking continuation or waiting for a pullback?"
+            )
+        return [c1, c2]
+
+    if regime == "SHORT_SQUEEZE":
         c1 = (
-            f"Wild derivatives skew on {tag} right now — market perp funding is sitting at "
-            f"{format_funding_8h(f8)} across {format_compact_usd(oi)} in perp OI{spot_clause}. "
-            f"When {side} pay that much carry while $BTC sits calm near {btc_px}, even modest spot flow can trigger a fast {opp}."
+            f"Classic squeeze dynamics on {tag} around {px}: {pct_str} 24h with {format_funding_8h(f8)} market perp funding across {format_compact_usd(oi)} OI{flow_suffix}. "
+            f"Bears paying steep carry into green candles usually fuel fast repricing while $BTC holds near {btc_px}."
         )
         c2 = (
-            f"Watching {tag} around {px} purely for the funding reset. "
-            f"With {format_funding_8h(f8)} and {format_compact_usd(oi)} OI, the crowded side needs immediate momentum to justify the carry — "
-            f"otherwise positioning usually unwinds first. How are you reading {tag} into the next session?"
+            f"Key watch on {tag} now is post-squeeze follow-through — once short covering slows, "
+            f"real spot bids ({vol_str} 24h vol) have to step in to defend {px}. Curious if funding normalizes before the next move."
         )
         return [c1, c2]
 
-    # Spot mover / high-volume coin (varied phrasing by slot_index so #1 and #2 never look templated)
-    move_val = float(pct_24h or 0.0)
-    vol_str = format_compact_usd(vol_24h)
-    pct_str = format_pct(move_val, 1)
-    variant = slot_index % 2
+    if regime == "CROWDED_SHORTS":
+        spot_clause = (
+            f" ({pct_str} on {vol_str} Binance Spot vol)"
+            if vol_24h is not None and pct_24h is not None
+            else ""
+        )
+        if variant == 0:
+            c1 = (
+                f"Crowded short tape on {tag} right now — market perp funding sits at {format_funding_8h(f8)} "
+                f"across {format_compact_usd(oi)} OI{spot_clause}{flow_suffix}. "
+                f"With $BTC calm near {btc_px}, bears need immediate downside follow-through to justify that carry."
+            )
+            c2 = (
+                f"Tracking {tag} near {px} purely for a funding reset.{macro_tail} "
+                f"paying {format_funding_8h(f8)} on {format_compact_usd(oi)} OI creates heavy unwind risk whenever spot bids show up — how are you reading {tag} here?"
+            )
+        else:
+            c1 = (
+                f"Derivatives positioning on {tag} is stretched: {format_funding_8h(f8)} perp funding with {format_compact_usd(oi)} OI{flow_suffix}. "
+                f"Against balanced major pairs ($BTC at {btc_px}), skewed altcoin carry rarely stays extreme for long."
+            )
+            c2 = (
+                f"Either spot weakness accelerates to validate {tag} shorts, or crowded positioning snaps back around funding intervals. "
+                f"Keeping {px} and orderflow balance on watch rather than guessing direction."
+            )
+        return [c1, c2]
 
+    if regime == "OVERHEATED_LONGS":
+        c1 = (
+            f"Long leverage is heating up on {tag} near {px} — market perp funding jumped to {format_funding_8h(f8)} "
+            f"on {format_compact_usd(oi)} OI{flow_suffix}, far hotter than $BTC around {btc_px}."
+        )
+        c2 = (
+            f"When {tag} longs pay {format_funding_8h(f8)}, fresh spot turnover ({vol_str}) needs to stay strong to absorb carry pressure. "
+            f"If spot momentum cools, crowded perps usually flush before resetting."
+        )
+        return [c1, c2]
+
+    if regime == "DISTRIBUTION_RISK":
+        if variant == 0:
+            c1 = (
+                f"Interesting divergence on {tag} near {px}: price is up {pct_str} on {vol_str} Binance Spot volume, "
+                f"yet orderflow shows {flow_txt or 'sub-50% taker buying'}. Worth watching whether passive supply caps the run while $BTC sits near {btc_px}."
+            )
+            c2 = (
+                f"After a {pct_str} push on {tag}, the tape matters more than the headline candle — "
+                f"if net taker buying stays under 50%, late momentum bids often get absorbed into overhead supply. Watching how {px} reacts on volume dips."
+            )
+        else:
+            c1 = (
+                f"Headline move on {tag} looks huge ({pct_str} on {vol_str} 24h turnover), but under the hood {flow_txt or 'taker flow is lagging'}. "
+                f"High-beta spikes with soft taker aggression tend to turn choppy quickly if $BTC ({btc_px}) stays flat."
+            )
+            c2 = (
+                f"Noticing sellers meeting strength on {tag} around {px} ({flow_txt or 'distribution tape'}). "
+                f"Either buyers reclaim taker control above breakout highs, or range mean-reversion kicks in — which side are you watching?"
+            )
+        return [c1, c2]
+
+    # ACTIVE_ROTATION (split by up/down + slot variant)
+    move_val = float(pct_24h or 0.0)
     if move_val >= 0:
         if variant == 0:
             c1 = (
-                f"Strong relative strength on {tag} ({pct_str} in 24h) backed by {vol_str} in Binance Spot volume near {px}. "
-                f"While $BTC is only {btc_24h} around {btc_px}, real eight-figure turnover like this shows active spot rotation rather than a thin-book wick."
+                f"Active rotation into {tag} ({pct_str} in 24h) backed by {vol_str} in Binance Spot volume near {px}{flow_suffix}. "
+                f"While $BTC holds {btc_24h} around {btc_px}, real eight-figure liquidity shows traders focusing selectively on high-beta books."
             )
-            if has_funding:
-                c2 = (
-                    f"Key detail on {tag} here: {pct_str} on {vol_str} spot turnover, while market perp funding reads "
-                    f"{format_funding_8h(f8)} on {format_compact_usd(oi)} OI. "
-                    f"If volume holds through the US session without funding overheating, bulls keep the structure; if turnover fades, late chases usually get trapped."
-                )
-            else:
-                c2 = (
-                    f"After a {pct_str} run to {px} on {vol_str} 24h volume, the real test for {tag} is whether buyers defend prior breakout levels "
-                    f"once intraday liquidity cools. Watching volume follow-through over pure price candles here — are you tracking {tag} for continuation or a retest?"
-                )
+            c2 = (
+                f"With {vol_str} traded on {tag} around {px}{flow_suffix},{macro_tail} "
+                f"the test into US hours is whether bids defend intraday structure once initial volume cools — tracking continuation or a retest?"
+            )
         else:
             c1 = (
-                f"Liquidity is clearly concentrating in {tag} today — {vol_str} in 24h Binance Spot turnover with price up {pct_str} around {px}, "
-                f"even as $BTC stays quiet near {btc_px} ({btc_24h}). Hard to ignore that level of relative volume."
+                f"Liquidity is concentrating in {tag} today — {vol_str} in 24h Binance Spot turnover with price up {pct_str} near {px}{flow_suffix}, "
+                f"diverging cleanly from a quiet $BTC at {btc_px}."
             )
-            if has_funding:
-                c2 = (
-                    f"Keeping an eye on how {tag} handles {px} with {vol_str} in spot volume and {format_funding_8h(f8)} perp funding "
-                    f"({format_compact_usd(oi)} OI). Spot-led legs tend to hold much better than pure leverage squeezes — watching whether bids stay sticky."
-                )
-            else:
-                c2 = (
-                    f"With {vol_str} already traded on {tag} ({pct_str} 24h), intraday range compression around {px} matters more than chasing green candles. "
-                    f"If spot demand stays steady into US hours, momentum stays alive; otherwise quick profit-taking usually shows up first."
-                )
+            c2 = (
+                f"Orderflow check on {tag} ({flow_txt or vol_str + ' 24h vol'}): "
+                f"holding tight consolidation near {px} usually signals healthier rotation than vertical chases. Watching how volume behaves into the next session."
+            )
     else:
         if variant == 0:
             c1 = (
-                f"Heavy two-way repricing on {tag} ({pct_str} over 24h) with {vol_str} in Binance Spot turnover near {px}, "
-                f"diverging sharply from $BTC ({btc_24h} near {btc_px}). Worth watching whether bids start absorbing supply or volume keeps expanding on red candles."
-            )
-            if has_funding:
-                c2 = (
-                    f"{tag} is down {pct_str} around {px} while market perp funding sits at {format_funding_8h(f8)} "
-                    f"on {format_compact_usd(oi)} OI. Heavy volume ({vol_str}) during a drawdown often marks either capitulation absorption or forced unwinds — "
-                    f"curious if spot depth stabilizes here."
-                )
-            else:
-                c2 = (
-                    f"Tough session for {tag} at {pct_str} ({vol_str} 24h vol) while $BTC holds near {btc_px}. "
-                    f"Big volume pullbacks usually need a clear base before momentum rotates back in — waiting to see if {px} holds as support."
-                )
-        else:
-            c1 = (
-                f"Noticeable outflow on {tag} today ({pct_str} near {px} on {vol_str} Binance Spot volume) while $BTC sits at {btc_px}. "
-                f"Watching whether lower wicks start attracting real spot absorption or sellers stay in control."
+                f"Heavy two-way repricing on {tag} ({pct_str} in 24h) on {vol_str} Binance Spot turnover near {px}{flow_suffix}, "
+                f"diverging from $BTC ({btc_24h} at {btc_px}). Watching whether spot bids start absorbing supply here."
             )
             c2 = (
-                f"After sliding {pct_str} on {vol_str} turnover, {tag} is entering a prove-it zone around {px}. "
-                f"Until volume cools and a higher low forms, catching falling momentum tends to be tricky — where are you watching for stabilization?"
+                f"After a {pct_str} slide on {vol_str} volume, {tag} needs seller exhaustion and steadier orderflow{flow_suffix} "
+                f"before building a reliable base around {px}."
+            )
+        else:
+            c1 = (
+                f"Sharp pullback on {tag} ({pct_str} near {px} on {vol_str} turnover){flow_suffix} even as $BTC stays near {btc_px}. "
+                f"High-volume drawdowns usually mark either forced unwinds or early dip absorption."
+            )
+            c2 = (
+                f"Keeping {tag} on watch around {px} — waiting to see taker buy balance stabilize before calling a floor. "
+                f"Are you watching {tag} for a bounce or staying patient?"
             )
     return [c1, c2]
 
 
-def build_manual_widget_post(spotlight: dict[str, Any], btc: dict[str, Any]) -> str:
+def build_manual_widget_post(
+    spotlight: dict[str, Any],
+    btc: dict[str, Any],
+    macro: dict[str, Any] | None,
+) -> str:
     """Build 1 balanced two-sided English post for tonight's Manual Candle Chart Widget."""
     base = spotlight["base"]
     tag = f"${base}"
@@ -519,13 +684,31 @@ def build_manual_widget_post(spotlight: dict[str, Any], btc: dict[str, Any]) -> 
     btc_24h = format_pct(btc.get("change_24h_pct"), 1)
     high_24h = format_price(spotlight.get("high_24h"))
     low_24h = format_price(spotlight.get("low_24h"))
+    of = spotlight.get("orderflow") or {}
 
-    perp_line = ""
+    intel_bits: list[str] = []
+    if of.get("taker_buy_pct_24h") is not None:
+        intel_bits.append(f"24h Taker Buy sits at {of['taker_buy_pct_24h']:.0f}%")
+    if of.get("vol_spike_ratio") is not None:
+        intel_bits.append(f"hourly volume is running at {of['vol_spike_ratio']:.1f}x its 24h average")
+    if of.get("is_7d_high_breakout") is True:
+        intel_bits.append("price cleared its 7-day high")
+    if of.get("oi_delta_4h_pct") is not None:
+        intel_bits.append(f"4h perp OI shifted {format_pct(of['oi_delta_4h_pct'], 1)}")
     if spotlight.get("open_interest_usd") and spotlight.get("funding_8h_eq_pct") is not None:
-        perp_line = (
-            f" Derivatives positioning shows {format_funding_8h(spotlight['funding_8h_eq_pct'])} "
-            f"market perp funding across {format_compact_usd(spotlight['open_interest_usd'])} OI."
+        intel_bits.append(
+            f"market perp funding reads {format_funding_8h(spotlight['funding_8h_eq_pct'])} on {format_compact_usd(spotlight['open_interest_usd'])} OI"
         )
+
+    macro_note = _macro_short_note(macro)
+    if macro_note:
+        intel_bits.append(f"broader sentiment shows {macro_note}")
+
+    context_block = (
+        "Tape check: " + "; ".join(intel_bits[:3]) + ".\n\n"
+        if intel_bits
+        else ""
+    )
 
     if pct_24h >= 0:
         hook = (
@@ -533,53 +716,91 @@ def build_manual_widget_post(spotlight: dict[str, Any], btc: dict[str, Any]) -> 
             f"(24h range {low_24h}–{high_24h}) while $BTC held steady near {btc_px} ({btc_24h})."
         )
         two_sided = (
-            f"Two scenarios to watch on the {base}/USDT chart tonight:{perp_line}\n"
-            f"- Continuation case: 24h spot volume stays elevated and buyers keep absorbing pullbacks above intraday mid-range while $BTC remains stable.\n"
-            f"- Reversal risk: Turnover thins out after the initial expansion, leaving late momentum bids vulnerable to a sharp mean-reversion flush back toward {low_24h}."
+            f"{context_block}Two scenarios to watch on the {base}/USDT chart tonight:\n"
+            f"- Continuation case: Spot volume and buyer-side taker flow stay elevated above intraday mid-range while $BTC remains stable.\n"
+            f"- Reversal risk: Turnover thins out or net taker buying slips below 50%, leaving late momentum bids exposed to a pullback toward {low_24h}."
         )
         question = (
-            f"Does {tag} build a higher base above {px} into the US session, or fade back into the range if $BTC stays quiet? NFA."
+            f"Does {tag} hold a higher base above {px} into the US session, or fade back into the range if $BTC stays quiet? NFA."
         )
     else:
         hook = (
-            f"{tag} saw heavy volatility today, sliding {pct_str} near {px} on {vol_str} in Binance Spot turnover "
+            f"{tag} saw sharp volatility today, sliding {pct_str} near {px} on {vol_str} in Binance Spot turnover "
             f"(24h range {low_24h}–{high_24h}) even as $BTC traded calmly around {btc_px} ({btc_24h})."
         )
         two_sided = (
-            f"Two scenarios to watch on the {base}/USDT chart tonight:{perp_line}\n"
-            f"- Relief bounce case: Selling volume exhausts near {low_24h} and spot bids defend the intraday floor while $BTC holds steady.\n"
-            f"- Continuation downside risk: Failed bounces on weak liquidity open room for another leg lower if broader altcoin risk appetite cools."
+            f"{context_block}Two scenarios to watch on the {base}/USDT chart tonight:\n"
+            f"- Relief bounce case: Selling pressure exhausts near {low_24h} and taker buying recovers above 50% while $BTC stays steady.\n"
+            f"- Continuation downside risk: Weak bounces on fading turnover leave room for another leg lower if risk appetite cools."
         )
         question = (
-            f"Is {tag} carving out a high-volume base near {px}, or still working through supply before stabilizing? NFA."
+            f"Is {tag} building a high-volume floor near {px}, or still working through supply before stabilizing? NFA."
         )
 
     return f"{hook}\n\n{two_sided}\n\n{question}"
 
 
 def assemble_copilot_message(brief: dict[str, Any]) -> str:
-    """Assemble the complete 3-part Daily Manual Copilot briefing."""
+    """Assemble the complete 3-part Daily Manual Copilot v3 briefing."""
     btc = brief["btc"]
     top3 = brief["top3"]
     spotlight = brief["spotlight"]
+    macro = brief.get("macro_onchain") or {}
+    opportunities = brief.get("opportunities") or []
+
+    # Macro & On-chain header line (strictly non-None fields)
+    macro_bits: list[str] = []
+    fg = macro.get("fear_greed") or {}
+    if fg.get("value") is not None:
+        cls_txt = f" ({fg['classification']})" if fg.get("classification") else ""
+        delta_txt = (
+            f" [{fg['delta_1d']:+d} 1d]" if fg.get("delta_1d") is not None else ""
+        )
+        macro_bits.append(f"Fear & Greed: {fg['value']}{cls_txt}{delta_txt}")
+    sc = macro.get("stablecoins") or {}
+    if sc.get("stablecoin_7d_change_usd") is not None:
+        pct_s = (
+            f" ({format_pct(sc['stablecoin_7d_change_pct'], 2)})"
+            if sc.get("stablecoin_7d_change_pct") is not None
+            else ""
+        )
+        macro_bits.append(
+            f"Stablecoins 7d: {format_compact_usd(sc['stablecoin_7d_change_usd'], signed=True)}{pct_s}"
+        )
+    dx = macro.get("dex_volume") or {}
+    if dx.get("dex_vol_24h_usd") is not None:
+        dx_chg = (
+            f" ({format_pct(dx['dex_vol_change_1d_pct'], 1)} 1d)"
+            if dx.get("dex_vol_change_1d_pct") is not None
+            else ""
+        )
+        macro_bits.append(f"DEX 24h: {format_compact_usd(dx['dex_vol_24h_usd'])}{dx_chg}")
 
     lines: list[str] = [
-        f"🚀 DAILY MANUAL COPILOT — {brief['timestamp_vn']} ({brief['timestamp_utc']})",
+        f"🚀 DAILY MANUAL COPILOT v3 — {brief['timestamp_vn']} ({brief['timestamp_utc']})",
         (
             f"📊 Market Anchor: $BTC {format_price(btc['price'])} ({format_pct(btc['change_24h_pct'], 1)} 24h, "
             f"Spot Vol {format_compact_usd(btc['quote_vol_24h'])}, "
             f"Perp OI {format_compact_usd(btc.get('open_interest_usd'))})"
         ),
-        "",
-        "━━━━━━━━━━━━━━━━━━━━",
-        "1️⃣ COMMENT HUNTER (Top 3 Coin Nóng — 6 Comment Dán Ngay)",
-        "━━━━━━━━━━━━━━━━━━━━",
     ]
+    if macro_bits:
+        lines.append("🌐 Macro & On-chain: " + " · ".join(macro_bits))
+
+    lines.extend(
+        [
+            "",
+            "━━━━━━━━━━━━━━━━━━━━",
+            "1️⃣ COMMENT HUNTER (Top 3 Coin Nóng — 6 Comment Orderflow Dán Ngay)",
+            "━━━━━━━━━━━━━━━━━━━━",
+        ]
+    )
 
     for idx, coin in enumerate(top3, start=1):
         sym = coin["base"]
         px = format_price(coin.get("price"))
-        stat_bits = []
+        of = coin.get("orderflow") or {}
+        stat_bits: list[str] = []
         if coin.get("change_24h_pct") is not None:
             stat_bits.append(f"24h {format_pct(coin['change_24h_pct'], 1)}")
         if coin.get("quote_vol_24h") is not None:
@@ -588,6 +809,17 @@ def assemble_copilot_message(brief: dict[str, Any]) -> str:
             stat_bits.append(
                 f"Funding {format_funding_8h(coin['funding_8h_eq_pct'])} | OI {format_compact_usd(coin['open_interest_usd'])}"
             )
+        if of.get("taker_buy_pct_24h") is not None:
+            stat_bits.append(f"Taker Buy {of['taker_buy_pct_24h']:.0f}%")
+        if of.get("vol_spike_ratio") is not None:
+            stat_bits.append(f"Vol {of['vol_spike_ratio']:.1f}x")
+        if of.get("is_7d_high_breakout") is True:
+            stat_bits.append("7D Breakout")
+        if of.get("oi_delta_4h_pct") is not None:
+            stat_bits.append(f"OI 4h {format_pct(of['oi_delta_4h_pct'], 1)}")
+        regime = of.get("regime")
+        if regime:
+            stat_bits.append(regime)
         stats_line = " · ".join(stat_bits)
 
         live_posts = fetch_square_posts_for_symbol(sym, limit=2)
@@ -601,11 +833,17 @@ def assemble_copilot_message(brief: dict[str, Any]) -> str:
         lines.append(f"   Hashtag: {hashtag_url}")
         lines.append(f"   Search:  {search_url}")
 
-        comments = build_comments_for_coin(coin, btc, slot_index=idx - 1)
+        comments = build_comments_for_coin(
+            coin,
+            btc,
+            macro,
+            slot_index=idx - 1,
+            day_ordinal=brief["day_ordinal"],
+        )
         lines.append(f"   💬 Comment A:\n{comments[0]}")
         lines.append(f"   💬 Comment B:\n{comments[1]}")
 
-    widget_post = build_manual_widget_post(spotlight, btc)
+    widget_post = build_manual_widget_post(spotlight, btc, macro)
     spot_sym = spotlight["base"]
 
     lines.extend(
@@ -619,8 +857,21 @@ def assemble_copilot_message(brief: dict[str, Any]) -> str:
             f"👉 Thao tác: Mở app Binance -> Dán bài -> Gắn Candle Chart Widget cho {spot_sym}/USDT -> Đăng",
             "",
             "━━━━━━━━━━━━━━━━━━━━",
-            "3️⃣ NHẮC KIỂM TRA CREATORPAD (CHIẾN DỊCH THƯỞNG USDC)",
+            "3️⃣ NHẮC KIỂM TRA CREATORPAD & CƠ HỘI BINANCE",
             "━━━━━━━━━━━━━━━━━━━━",
+        ]
+    )
+
+    if opportunities:
+        lines.append("📢 Thông báo Binance mới lọc được (CreatorPad / Write to Earn / Launchpool / Megadrop):")
+        for opp in opportunities:
+            date_tag = f"[{opp['release_date']}] " if opp.get("release_date") else ""
+            lines.append(f"- {date_tag}{opp['title']}")
+            lines.append(f"  {opp['url']}")
+        lines.append("")
+
+    lines.extend(
+        [
             "Kiểm tra nhanh các chiến dịch CreatorPad đang mở thưởng USDC tối nay (1 phút):",
             "https://www.binance.com/en/square/hashtag/creatorpad",
         ]
@@ -630,7 +881,6 @@ def assemble_copilot_message(brief: dict[str, Any]) -> str:
 
 
 def split_telegram_chunks(text: str, max_len: int = TELEGRAM_CHUNK_LIMIT) -> list[str]:
-    """Split text cleanly along paragraph/line boundaries so each chunk fits Telegram's 4096-char limit."""
     text = text.strip()
     if len(text) <= max_len:
         return [text]
@@ -648,7 +898,6 @@ def split_telegram_chunks(text: str, max_len: int = TELEGRAM_CHUNK_LIMIT) -> lis
         if len(para) <= max_len:
             current = para
         else:
-            # Split oversized paragraph by single lines
             for line in para.splitlines():
                 line_cand = f"{current}\n{line}" if current else line
                 if len(line_cand) <= max_len:
@@ -667,7 +916,6 @@ def split_telegram_chunks(text: str, max_len: int = TELEGRAM_CHUNK_LIMIT) -> lis
 
 
 def send_telegram_messages(text: str) -> None:
-    """Send briefing privately to Telegram, auto-splitting if > 4000 characters."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
@@ -715,7 +963,7 @@ def send_telegram_messages(text: str) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Daily Manual Copilot (Private Telegram Briefing)")
+    parser = argparse.ArgumentParser(description="Daily Manual Copilot v3 (Private Telegram Briefing)")
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -723,14 +971,15 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    print("[INFO] Collecting live Spot & Perp market data for Daily Manual Copilot ...")
+    print("[INFO] Collecting live Spot, Perp, Orderflow & Macro data for Daily Manual Copilot v3 ...")
     brief = collect_market_briefing()
     message = assemble_copilot_message(brief)
     chunks = split_telegram_chunks(message)
 
     print(
-        f"[INFO] Assembled Copilot package: {len(message)} chars across {len(chunks)} Telegram chunk(s). "
-        f"Top 3: {', '.join(c['base'] for c in brief['top3'])} | Widget Spotlight: {brief['spotlight']['base']}"
+        f"[INFO] Assembled Copilot v3 package: {len(message)} chars across {len(chunks)} Telegram chunk(s). "
+        f"Top 3: {', '.join(c['base'] for c in brief['top3'])} | Widget Spotlight: {brief['spotlight']['base']} | "
+        f"Opportunities found: {len(brief.get('opportunities') or [])}"
     )
 
     if args.dry_run:
@@ -743,7 +992,7 @@ def main() -> None:
         return
 
     send_telegram_messages(message)
-    print("[SUCCESS] Daily Manual Copilot delivered privately via Telegram.")
+    print("[SUCCESS] Daily Manual Copilot v3 delivered privately via Telegram.")
 
 
 if __name__ == "__main__":

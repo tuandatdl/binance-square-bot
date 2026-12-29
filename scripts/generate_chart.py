@@ -149,6 +149,72 @@ def tone_class(value: Any) -> str:
     return "flat"
 
 
+def format_signed_compact_usd(value: Any) -> str:
+    """Format signed USD delta as +$1.2B, -$840M, or +$45.2M."""
+    if value is None:
+        return ""
+    v = float(value)
+    abs_v = abs(v)
+    sign = "+" if v > 0 else ("-" if v < 0 else "")
+    if abs_v >= 1_000_000_000:
+        return f"{sign}${abs_v / 1_000_000_000:.2f}B"
+    if abs_v >= 100_000_000:
+        return f"{sign}${abs_v / 1_000_000:.0f}M"
+    if abs_v >= 10_000_000:
+        return f"{sign}${abs_v / 1_000_000:.1f}M"
+    if abs_v >= 1_000_000:
+        return f"{sign}${abs_v / 1_000_000:.2f}M"
+    if abs_v >= 1_000:
+        return f"{sign}${abs_v / 1_000:.0f}K"
+    return f"{sign}${abs_v:.0f}"
+
+
+def render_orderflow_pills(orderflow: dict[str, Any] | None) -> str:
+    """Render compact Hero Card orderflow pills (Taker Buy XX%, Vol X.Xx) when available."""
+    if not isinstance(orderflow, dict):
+        return ""
+    pills: list[str] = []
+    tb = orderflow.get("taker_buy_pct_24h")
+    if tb is not None:
+        tb_val = float(tb)
+        tb_tone = "up" if tb_val >= 53.0 else ("down" if tb_val <= 47.0 else "flat")
+        pills.append(
+            f'<span class="pill of-pill {tb_tone}">Taker Buy {tb_val:.0f}%</span>'
+        )
+    vs = orderflow.get("vol_spike_ratio")
+    if vs is not None:
+        vs_val = float(vs)
+        vs_tone = "gold" if vs_val >= 1.8 else "flat"
+        pills.append(
+            f'<span class="pill of-pill {vs_tone}">Vol {vs_val:.1f}x</span>'
+        )
+    if not pills:
+        return ""
+    return f'<div class="of-pills num">{"".join(pills)}</div>'
+
+
+def render_macro_strip(macro: dict[str, Any] | None) -> str:
+    """Render compact single-line Fear & Greed + Stablecoins 7d strip (only non-None fields)."""
+    if not isinstance(macro, dict):
+        return ""
+    items: list[str] = []
+    fg = macro.get("fear_greed")
+    if isinstance(fg, dict) and fg.get("value") is not None:
+        fg_val = int(fg["value"])
+        items.append(f'<span>Fear &amp; Greed: <strong>{fg_val}</strong></span>')
+    sc = macro.get("stablecoins")
+    if isinstance(sc, dict) and sc.get("stablecoin_7d_change_usd") is not None:
+        delta = float(sc["stablecoin_7d_change_usd"])
+        sc_tone = tone_class(delta)
+        items.append(
+            f'<span>Stablecoins 7d: <strong class="{sc_tone}">'
+            f'{esc(format_signed_compact_usd(delta))}</strong></span>'
+        )
+    if not items:
+        return ""
+    return f'<div class="macro-line num">{"".join(items)}</div>'
+
+
 BASE_CSS = """
 :root {
   --bg: #F7F7F5;
@@ -765,13 +831,59 @@ html, body {
   display: grid;
   grid-template-columns: 56px 1fr 96px 86px;
   align-items: center;
-  padding: 9px 0;
+  padding: 6.5px 0;
   border-bottom: 1px solid var(--border-soft);
 }
 
 .major-row:last-child {
   border-bottom: none;
   padding-bottom: 0;
+}
+
+.of-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 9px;
+}
+
+.pill.of-pill {
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 4px;
+}
+
+.pill.gold {
+  background: var(--gold-soft);
+  color: #8A6700;
+}
+
+.macro-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.macro-line strong {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.macro-line strong.up {
+  color: var(--up);
+}
+
+.macro-line strong.down {
+  color: var(--down);
 }
 
 .major-sym {
@@ -926,6 +1038,7 @@ def build_daily_close_html(data: dict) -> str:
             <div class="hero-value-block">
               <div class="hero-metric num {h_tone}{h_size_cls}">{esc(h_pct_str)}</div>
               <div class="hero-caption">24h Spot Price Change · Binance Spot</div>
+              {render_orderflow_pills(hero_item.get("orderflow"))}
             </div>
           </div>
           <div class="hero-stats">
@@ -965,6 +1078,7 @@ def build_daily_close_html(data: dict) -> str:
             <span>24h Vol <strong>{esc(format_compact_usd(btc.get("quoteVolume")))}</strong></span>
             <span>Perp OI <strong>{esc(format_compact_usd(btc.get("openInterestUsd")))}</strong></span>
           </div>
+          {render_macro_strip(data.get("macro_onchain"))}
         </section>
         """
     else:
@@ -1112,6 +1226,7 @@ def build_futures_pulse_html(data: dict) -> str:
             <div class="hero-value-block">
               <div class="hero-metric num {t}{size_cls}">{esc(hero_val)}</div>
               <div class="hero-caption">8h-Equivalent Market Perp Funding Rate</div>
+              {render_orderflow_pills(top.get("orderflow"))}
             </div>
           </div>
           <div class="hero-stats cols-3">
@@ -1159,6 +1274,7 @@ def build_futures_pulse_html(data: dict) -> str:
           <div class="dual-grid">
             {"".join(dual_cols)}
           </div>
+          {render_macro_strip(data.get("macro_onchain"))}
         </section>
         """
         if dual_cols
@@ -1310,6 +1426,7 @@ def build_us_watchlist_html(data: dict) -> str:
             <div class="hero-value-block">
               <div class="hero-metric num{size_cls}" style="color:var(--ink);">{esc(btc_px)}</div>
               <div class="hero-caption">Binance Spot Price · 24h Rolling Window</div>
+              {render_orderflow_pills(btc.get("orderflow"))}
             </div>
           </div>
           <div class="hero-stats cols-3">
@@ -1360,11 +1477,12 @@ def build_us_watchlist_html(data: dict) -> str:
 
     majors_card_html = (
         f"""
-        <section class="card card-anchor" style="padding:16px 24px 14px 24px;">
+        <section class="card card-anchor" style="padding:14px 24px 12px 24px;">
           <div class="kicker"><span class="kicker-mark"></span><span>Major Liquidity Anchors</span></div>
           <div class="major-list">
             {"".join(major_rows)}
           </div>
+          {render_macro_strip(data.get("macro_onchain"))}
         </section>
         """
         if major_rows
