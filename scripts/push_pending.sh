@@ -9,6 +9,7 @@ REMOTE="${1:-origin}"
 BRANCH="${2:-main}"
 
 if [[ -n "${GH_PUSH_TOKEN:-}" ]]; then
+  echo "GH_PUSH_TOKEN_SET=yes"
   umask 077
   ASKPASS_SCRIPT="$(mktemp "${TMPDIR:-/tmp}/git-askpass-XXXXXX.sh")"
   trap 'rm -f "${ASKPASS_SCRIPT:-}"' EXIT INT TERM
@@ -35,6 +36,12 @@ EOF
   fi
 
   echo "Warning: push with GH_PUSH_TOKEN failed; falling back to git push ${REMOTE} ${BRANCH}..." >&2
+else
+  echo "GH_PUSH_TOKEN_SET=no"
+fi
+
+if command -v gh >/dev/null 2>&1; then
+  gh auth setup-git >/dev/null 2>&1 || true
 fi
 
 echo "Pushing to ${REMOTE}/${BRANCH} using default git credentials..."
