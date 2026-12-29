@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import html
+from html.parser import HTMLParser
 import json
 import os
 import re
@@ -256,7 +258,7 @@ def fetch_square_posts_for_symbol(symbol: str, limit: int = 2) -> list[dict[str,
                     engagement,
                     {
                         "id": post_id,
-                        "url": f"https://www.binance.com/en/square/post/{post_id}",
+                        "url": f"https://app.binance.com/uni-qr/cpos/{post_id}",
                         "snippet": snippet or f"${symbol} discussion",
                     },
                 )
@@ -743,8 +745,59 @@ def build_manual_widget_post(
     return f"{hook}\n\n{two_sided}\n\n{question}"
 
 
+TELEGRAM_ALLOWED_TAGS = {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "blockquote"}
+
+
+def h(value: Any) -> str:
+    """Escape text for Telegram HTML parse_mode (<, >, & -> HTML entities)."""
+    return html.escape(str(value if value is not None else ""), quote=False)
+
+
+class _TelegramHTMLValidator(HTMLParser):
+    """Strict validator for Telegram Bot API HTML subset and balanced tag nesting."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.stack: list[str] = []
+        self.errors: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t not in TELEGRAM_ALLOWED_TAGS:
+            self.errors.append(f"Unsupported Telegram HTML tag <{tag}>")
+        self.stack.append(t)
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if not self.stack:
+            self.errors.append(f"Unexpected closing tag </{tag}> with empty stack")
+            return
+        top = self.stack.pop()
+        if top != t:
+            self.errors.append(f"Mismatched closing tag </{tag}> (expected </{top}>)")
+
+    def handle_data(self, data: str) -> None:
+        if "<" in data or ">" in data:
+            self.errors.append(f"Unescaped angle bracket in text data: {data[:40]!r}")
+
+
+def validate_telegram_html(chunk: str, max_chars: int = 4000) -> None:
+    """Raise ValueError if chunk exceeds max_chars or has invalid/unbalanced Telegram HTML."""
+    if len(chunk) > max_chars:
+        raise ValueError(
+            f"Telegram HTML chunk exceeds {max_chars} chars (got {len(chunk)} chars)"
+        )
+    parser = _TelegramHTMLValidator()
+    parser.feed(chunk)
+    parser.close()
+    if parser.stack:
+        parser.errors.append(f"Unclosed Telegram HTML tag(s): {parser.stack}")
+    if parser.errors:
+        raise ValueError("Invalid Telegram HTML: " + "; ".join(parser.errors))
+
+
 def assemble_copilot_message(brief: dict[str, Any]) -> str:
-    """Assemble the complete 3-part Daily Manual Copilot v3 briefing."""
+    """Assemble the complete 3-part Daily Manual Copilot v3 briefing in Telegram HTML."""
     btc = brief["btc"]
     top3 = brief["top3"]
     spotlight = brief["spotlight"]
@@ -779,25 +832,25 @@ def assemble_copilot_message(brief: dict[str, Any]) -> str:
         )
         macro_bits.append(f"DEX 24h: {format_compact_usd(dx['dex_vol_24h_usd'])}{dx_chg}")
 
-    lines: list[str] = [
-        f"🚀 DAILY MANUAL COPILOT v3 — {brief['timestamp_vn']} ({brief['timestamp_utc']})",
-        (
+    header_lines: list[str] = [
+        f"<b>🚀 DAILY MANUAL COPILOT v3 — {h(brief['timestamp_vn'])} ({h(brief['timestamp_utc'])})</b>",
+        h(
             f"📊 Market Anchor: $BTC {format_price(btc['price'])} ({format_pct(btc['change_24h_pct'], 1)} 24h, "
             f"Spot Vol {format_compact_usd(btc['quote_vol_24h'])}, "
             f"Perp OI {format_compact_usd(btc.get('open_interest_usd'))})"
         ),
     ]
     if macro_bits:
-        lines.append("🌐 Macro & On-chain: " + " · ".join(macro_bits))
+        header_lines.append("🌐 " + h("Macro & On-chain: " + " · ".join(macro_bits)))
 
-    lines.extend(
-        [
-            "",
-            "━━━━━━━━━━━━━━━━━━━━",
-            "1️⃣ COMMENT HUNTER (Top 3 Coin Nóng — 6 Comment Orderflow Dán Ngay)",
-            "━━━━━━━━━━━━━━━━━━━━",
-        ]
-    )
+    blocks: list[str] = [
+        "\n".join(header_lines),
+        (
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "<b>1️⃣ COMMENT HUNTER (Top 3 Coin Nóng — Chạm để Copy)</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━"
+        ),
+    ]
 
     for idx, coin in enumerate(top3, start=1):
         sym = coin["base"]
@@ -826,15 +879,19 @@ def assemble_copilot_message(brief: dict[str, Any]) -> str:
         stats_line = " · ".join(stat_bits)
 
         live_posts = fetch_square_posts_for_symbol(sym, limit=2)
+        app_trade_url = f"https://app.binance.com/en/trade/{sym}_USDT"
         hashtag_url = f"https://www.binance.com/en/square/hashtag/{sym}"
-        search_url = f"https://www.binance.com/en/square/search?s=%24{sym}"
 
-        lines.append(f"\n🔥 #{idx} ${sym} ({px}) — {stats_line}")
+        coin_lines: list[str] = [
+            f"🔥 <b>#{idx}</b> <code>${h(sym)}</code> ({h(px)}) — {h(stats_line)}"
+        ]
         if live_posts:
             for p_idx, post in enumerate(live_posts, start=1):
-                lines.append(f"   Post #{p_idx}: {post['url']}")
-        lines.append(f"   Hashtag: {hashtag_url}")
-        lines.append(f"   Search:  {search_url}")
+                coin_lines.append(f"📱 Post #{p_idx}: {h(post['url'])}")
+        coin_lines.append(
+            f"📱 {h('App (vào coin -> bấm tab Square):')} {h(app_trade_url)}"
+        )
+        coin_lines.append(f"🌐 Web/PC: {h(hashtag_url)}")
 
         comments = build_comments_for_coin(
             coin,
@@ -843,78 +900,163 @@ def assemble_copilot_message(brief: dict[str, Any]) -> str:
             slot_index=idx - 1,
             day_ordinal=brief["day_ordinal"],
         )
-        lines.append(f"   💬 Comment A:\n{comments[0]}")
-        lines.append(f"   💬 Comment B:\n{comments[1]}")
+        coin_lines.append(f"💬 <b>Comment A:</b>\n<pre>{h(comments[0])}</pre>")
+        coin_lines.append(f"💬 <b>Comment B:</b>\n<pre>{h(comments[1])}</pre>")
+        blocks.append("\n".join(coin_lines))
 
     widget_post = build_manual_widget_post(spotlight, btc, macro)
     spot_sym = spotlight["base"]
 
-    lines.extend(
-        [
-            "",
-            "━━━━━━━━━━━━━━━━━━━━",
-            f"2️⃣ BÀI VIẾT THỦ CÔNG GẮN WIDGET TỐI NAY (${spot_sym})",
-            "━━━━━━━━━━━━━━━━━━━━",
-            widget_post,
-            "",
-            f"👉 Thao tác: Mở app Binance -> Dán bài -> Gắn Candle Chart Widget cho {spot_sym}/USDT -> Đăng",
-            "",
-            "━━━━━━━━━━━━━━━━━━━━",
-            "3️⃣ NHẮC KIỂM TRA CREATORPAD & CƠ HỘI BINANCE",
-            "━━━━━━━━━━━━━━━━━━━━",
-        ]
+    blocks.append(
+        "\n".join(
+            [
+                "━━━━━━━━━━━━━━━━━━━━",
+                f"<b>2️⃣ BÀI VIẾT THỦ CÔNG GẮN WIDGET TỐI NAY</b> (<code>${h(spot_sym)}</code>)",
+                "━━━━━━━━━━━━━━━━━━━━",
+                f"<pre>{h(widget_post)}</pre>",
+                f"👉 {h(f'Thao tác: Mở app Binance -> Dán bài -> Gắn Candle Chart Widget cho {spot_sym}/USDT -> Đăng')}",
+            ]
+        )
     )
 
+    opp_lines: list[str] = [
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"<b>3️⃣ {h('NHẮC KIỂM TRA CREATORPAD & CƠ HỘI BINANCE')}</b>",
+        "━━━━━━━━━━━━━━━━━━━━",
+    ]
     if opportunities:
-        lines.append("📢 Thông báo Binance mới lọc được (CreatorPad / Write to Earn / Launchpool / Megadrop):")
+        opp_lines.append(
+            h(
+                "📢 Thông báo Binance mới lọc được (CreatorPad / Write to Earn / Launchpool / Megadrop):"
+            )
+        )
         for opp in opportunities:
             date_tag = f"[{opp['release_date']}] " if opp.get("release_date") else ""
-            lines.append(f"- {date_tag}{opp['title']}")
-            lines.append(f"  {opp['url']}")
-        lines.append("")
+            opp_lines.append(f"- {h(date_tag + opp['title'])}")
+            opp_lines.append(f"  {h(opp['url'])}")
+        opp_lines.append("")
 
-    lines.extend(
+    opp_lines.extend(
         [
-            "Kiểm tra nhanh các chiến dịch CreatorPad đang mở thưởng USDC tối nay (1 phút):",
+            h("Kiểm tra nhanh các chiến dịch CreatorPad đang mở thưởng USDC tối nay (1 phút):"),
             "https://www.binance.com/en/square/hashtag/creatorpad",
         ]
     )
+    blocks.append("\n".join(opp_lines))
 
-    return "\n".join(lines).strip() + "\n"
+    return "\n\n".join(blocks).strip() + "\n"
+
+
+def _split_top_level_html_blocks(text: str) -> list[str]:
+    """Split HTML text on blank lines (\\n\\n) ONLY outside <pre>...</pre> blocks
+    so multi-paragraph <pre> blocks are never torn in half."""
+    raw_parts = text.split("\n\n")
+    blocks: list[str] = []
+    buf: list[str] = []
+    in_pre = False
+
+    for part in raw_parts:
+        buf.append(part)
+        opens = len(re.findall(r"(?i)<pre(?:\s[^>]*)?>", part))
+        closes = len(re.findall(r"(?i)</pre>", part))
+        if opens > closes:
+            in_pre = True
+        elif closes > opens:
+            in_pre = False
+        if not in_pre:
+            blocks.append("\n\n".join(buf))
+            buf = []
+
+    if buf:
+        blocks.append("\n\n".join(buf))
+    return blocks
+
+
+def _split_oversized_html_block(block: str, max_len: int) -> list[str]:
+    """Safely split a single oversized block without leaving unclosed <pre> tags."""
+    if len(block) <= max_len:
+        return [block]
+
+    # Split line-by-line while tracking <pre> state so every sub-chunk stays valid HTML
+    sub_chunks: list[str] = []
+    current_lines: list[str] = []
+    current_len = 0
+    in_pre = False
+
+    def flush(close_pre: bool) -> None:
+        nonlocal current_lines, current_len
+        if not current_lines:
+            return
+        body = "\n".join(current_lines)
+        if close_pre:
+            body += "</pre>"
+        sub_chunks.append(body)
+        current_lines = []
+        current_len = 0
+
+    for line in block.splitlines():
+        opens = len(re.findall(r"(?i)<pre(?:\s[^>]*)?>", line))
+        closes = len(re.findall(r"(?i)</pre>", line))
+        # Reserve room for closing </pre> if we are currently inside a <pre> block
+        reserve = 6 if (in_pre or opens > closes) else 0
+        added_len = len(line) + (1 if current_lines else 0)
+        if current_lines and current_len + added_len + reserve > max_len:
+            flush(close_pre=in_pre)
+            if in_pre:
+                current_lines.append("<pre>" + line)
+                current_len = len(line) + 5
+            else:
+                current_lines.append(line)
+                current_len = len(line)
+        else:
+            current_lines.append(line)
+            current_len += added_len
+
+        if opens > closes:
+            in_pre = True
+        elif closes > opens:
+            in_pre = False
+
+    flush(close_pre=False)
+    return sub_chunks
 
 
 def split_telegram_chunks(text: str, max_len: int = TELEGRAM_CHUNK_LIMIT) -> list[str]:
+    """Split Telegram HTML cleanly across top-level blocks so every chunk <= 4000 chars
+    and never cuts through an open HTML tag."""
     text = text.strip()
     if len(text) <= max_len:
+        validate_telegram_html(text)
         return [text]
+
+    # Reserve prefix overhead for "<b>[i/N]</b>\n" when multiple chunks are needed
+    effective_limit = min(max_len, 4000) - 20
+    blocks = _split_top_level_html_blocks(text)
 
     chunks: list[str] = []
     current = ""
-    for para in text.split("\n\n"):
-        candidate = f"{current}\n\n{para}" if current else para
-        if len(candidate) <= max_len:
+    for blk in blocks:
+        candidate = f"{current}\n\n{blk}" if current else blk
+        if len(candidate) <= effective_limit:
             current = candidate
             continue
         if current:
             chunks.append(current)
             current = ""
-        if len(para) <= max_len:
-            current = para
+        if len(blk) <= effective_limit:
+            current = blk
         else:
-            for line in para.splitlines():
-                line_cand = f"{current}\n{line}" if current else line
-                if len(line_cand) <= max_len:
-                    current = line_cand
-                else:
-                    if current:
-                        chunks.append(current)
-                    current = line[:max_len]
+            for sub in _split_oversized_html_block(blk, effective_limit):
+                chunks.append(sub)
     if current:
         chunks.append(current)
 
     if len(chunks) > 1:
         total = len(chunks)
-        chunks = [f"[{i}/{total}]\n{chunk}" for i, chunk in enumerate(chunks, start=1)]
+        chunks = [f"<b>[{i}/{total}]</b>\n{chunk}" for i, chunk in enumerate(chunks, start=1)]
+
+    for chunk in chunks:
+        validate_telegram_html(chunk)
     return chunks
 
 
@@ -935,6 +1077,7 @@ def send_telegram_messages(text: str) -> None:
             {
                 "chat_id": chat_id,
                 "text": chunk,
+                "parse_mode": "HTML",
                 "disable_web_page_preview": True,
             }
         ).encode("utf-8")
@@ -961,7 +1104,7 @@ def send_telegram_messages(text: str) -> None:
             )
             sys.exit(1)
         print(
-            f"[SUCCESS] Sent Telegram chunk {idx}/{len(chunks)} ({len(chunk)} chars)."
+            f"[SUCCESS] Sent Telegram HTML chunk {idx}/{len(chunks)} ({len(chunk)} chars)."
         )
 
 
@@ -970,7 +1113,7 @@ def main() -> None:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Generate briefing and save locally to logs/daily_copilot_latest.md without sending Telegram.",
+        help="Generate HTML briefing, validate chunks, and save locally to logs/daily_copilot_latest.md.",
     )
     args = parser.parse_args()
 
@@ -980,10 +1123,12 @@ def main() -> None:
     chunks = split_telegram_chunks(message)
 
     print(
-        f"[INFO] Assembled Copilot v3 package: {len(message)} chars across {len(chunks)} Telegram chunk(s). "
+        f"[INFO] Assembled Copilot v3 HTML package: {len(message)} chars across {len(chunks)} Telegram chunk(s) "
+        f"(chunk sizes: {[len(c) for c in chunks]}). "
         f"Top 3: {', '.join(c['base'] for c in brief['top3'])} | Widget Spotlight: {brief['spotlight']['base']} | "
         f"Opportunities found: {len(brief.get('opportunities') or [])}"
     )
+    print(f"[PASS] Telegram HTML validation passed for all {len(chunks)} chunk(s) (balanced tags, <= 4000 chars).")
 
     if args.dry_run:
         logs_dir = os.path.join(REPO_ROOT, "logs")
@@ -991,11 +1136,11 @@ def main() -> None:
         out_path = os.path.join(logs_dir, "daily_copilot_latest.md")
         with open(out_path, "w", encoding="utf-8") as fh:
             fh.write(message)
-        print(f"[DRY-RUN SUCCESS] Saved private preview locally to {out_path} (gitignored).")
+        print(f"[DRY-RUN SUCCESS] Saved private HTML preview locally to {out_path} (gitignored).")
         return
 
     send_telegram_messages(message)
-    print("[SUCCESS] Daily Manual Copilot v3 delivered privately via Telegram.")
+    print("[SUCCESS] Daily Manual Copilot v3 delivered privately via Telegram (HTML mode).")
 
 
 if __name__ == "__main__":
