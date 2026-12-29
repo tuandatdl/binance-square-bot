@@ -97,38 +97,46 @@ jobs:
           fi
 
           DRAFT_PNG="${DRAFT_MD%.md}.png"
-          DRAFT_TEXT="$(cat "$DRAFT_MD")"
-          LOG_FILE="$(mktemp)"
-          trap 'rm -f "$LOG_FILE"' EXIT
+          RESULT_JSON="$(mktemp)"
+          trap 'rm -f "$RESULT_JSON"' EXIT
 
           set +e
           if [ -s "$DRAFT_PNG" ]; then
-            echo "Detected paired chart image: ${DRAFT_PNG}. Publishing via post-image.mjs..."
-            node .agents/skills/square-post/scripts/post-image.mjs \
-              --text "$DRAFT_TEXT" \
-              --images "$DRAFT_PNG" > "$LOG_FILE" 2>&1
+            echo "Detected paired chart image: ${DRAFT_PNG}. Publishing via safe wrapper (post-image.mjs)..."
+            python3 scripts/square_publish.py \
+              --text-file "$DRAFT_MD" \
+              --image "$DRAFT_PNG" \
+              --json-out "$RESULT_JSON"
             PUBLISH_RC=$?
           else
-            echo "No paired chart image found. Publishing via post-text.mjs..."
-            node .agents/skills/square-post/scripts/post-text.mjs \
-              --text "$DRAFT_TEXT" > "$LOG_FILE" 2>&1
+            echo "No paired chart image found. Publishing via safe wrapper (post-text.mjs)..."
+            python3 scripts/square_publish.py \
+              --text-file "$DRAFT_MD" \
+              --json-out "$RESULT_JSON"
             PUBLISH_RC=$?
           fi
           set -e
 
-          cat "$LOG_FILE"
+          PUB_STATUS="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("status","error"))' "$RESULT_JSON" 2>/dev/null || echo "error")"
+          ERR_CODE="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("error_code") or "")' "$RESULT_JSON" 2>/dev/null || echo "")"
+          POST_ID="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("post_id") or "unavailable")' "$RESULT_JSON" 2>/dev/null || echo "unavailable")"
+          POST_URL="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("post_url") or "unavailable")' "$RESULT_JSON" 2>/dev/null || echo "unavailable")"
 
-          if [ "$PUBLISH_RC" -ne 0 ]; then
-            echo "::error::Binance Square publish failed (exit code ${PUBLISH_RC}). Draft kept in ${DRAFT_MD} for manual review."
-            exit "$PUBLISH_RC"
+          if [ "$PUB_STATUS" = "sensitive_word_blocked" ]; then
+            echo "::warning::Binance Square rejected ${DRAFT_MD} due to sensitive-word policy (code ${ERR_CODE}). Stopping cleanly without retry; draft remains in ${DRAFT_MD} for manual edit."
+            exit 0
           fi
 
-          POST_ID="$(grep -m1 '^ID: ' "$LOG_FILE" | sed 's/^ID: //' | tr -d '\r' || true)"
-          POST_URL="$(grep -m1 '^Link: ' "$LOG_FILE" | sed 's/^Link: //' | tr -d '\r' || true)"
-          POST_ID="${POST_ID:-unavailable}"
-          POST_URL="${POST_URL:-unavailable}"
-          PUB_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          if [ "$PUB_STATUS" != "published" ] && [ "$PUB_STATUS" != "published_without_id" ]; then
+            echo "::error::Binance Square publish failed (status=${PUB_STATUS}, code=${ERR_CODE}, exit=${PUBLISH_RC}). Draft kept in ${DRAFT_MD} for manual review."
+            exit 1
+          fi
 
+          if [ "$PUB_STATUS" = "published_without_id" ]; then
+            echo "::warning::HTTP 504 / ID unavailable on /content/add — treating ${DRAFT_MD} as published_without_id and archiving without retry to prevent duplicate posts."
+          fi
+
+          PUB_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           BASENAME="$(basename "$DRAFT_MD")"
           DEST_MD="queue/published/${BASENAME}"
 
@@ -138,8 +146,8 @@ jobs:
             mv "$DRAFT_PNG" "queue/published/${BASENAME%.md}.png"
           fi
 
-          printf '\n---\nPublished-At-UTC: %s\nPost-ID: %s\nPost-URL: %s\n' \
-            "$PUB_UTC" "$POST_ID" "$POST_URL" >> "$DEST_MD"
+          printf '\n---\nPublished-At-UTC: %s\nPublish-Status: %s\nPost-ID: %s\nPost-URL: %s\n' \
+            "$PUB_UTC" "$PUB_STATUS" "$POST_ID" "$POST_URL" >> "$DEST_MD"
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -148,4 +156,4 @@ jobs:
           git pull --rebase origin main
           git push origin main
 
-          echo "Published and archived successfully -> ${DEST_MD} (Post-ID: ${POST_ID})"
+          echo "Published and archived successfully -> ${DEST_MD} (Status: ${PUB_STATUS}, Post-ID: ${POST_ID})"

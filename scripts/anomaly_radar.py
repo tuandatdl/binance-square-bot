@@ -75,6 +75,7 @@ from orderflow_engine import (  # noqa: E402
     fetch_spot_orderflow,
     load_market_history,
 )
+from square_publish import publish_post  # noqa: E402
 
 SPOT_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
 
@@ -414,15 +415,27 @@ def scan_published_context(
             age_hours = (
                 (now - pub_dt).total_seconds() / 3600.0 if pub_dt is not None else 999.0
             )
+            try:
+                mtime_dt = datetime.datetime.fromtimestamp(
+                    os.path.getmtime(full_path), tz=datetime.timezone.utc
+                )
+                mtime_age_hours = (now - mtime_dt).total_seconds() / 3600.0
+            except OSError:
+                mtime_age_hours = 999.0
+
+            within_12h = (
+                age_hours <= DUPLICATE_CASHTAG_WINDOW_HOURS
+                or mtime_age_hours <= DUPLICATE_CASHTAG_WINDOW_HOURS
+            )
             content = ""
-            if age_hours <= max(DUPLICATE_CASHTAG_WINDOW_HOURS, COIN_COOLDOWN_HOURS):
+            if within_12h or age_hours <= COIN_COOLDOWN_HOURS:
                 try:
                     with open(full_path, "r", encoding="utf-8") as fh:
                         content = fh.read()
                 except OSError:
                     content = ""
 
-            if content and age_hours <= DUPLICATE_CASHTAG_WINDOW_HOURS:
+            if content and within_12h:
                 tags = set(CASHTAG_IN_TEXT_RE.findall(content))
                 if tags:
                     recent_12h_tag_sets.append(tags)
@@ -1392,32 +1405,157 @@ def run_compliance_check(draft_md_path: str) -> tuple[bool, str]:
     return proc.returncode == 0, output.strip()
 
 
-def publish_to_square(text: str, image_path: str) -> tuple[str, str]:
-    if not os.environ.get("BINANCE_SQUARE_OPENAPI_KEY"):
-        raise RuntimeError("Missing environment variable BINANCE_SQUARE_OPENAPI_KEY.")
+def publish_to_square(
+    text: str,
+    image_path: str,
+    publish_fn=publish_post,
+) -> dict[str, Any]:
+    """Execute a single non-retrying publish call via square_publish.publish_post."""
+    return publish_fn(text, image_path=image_path)
 
-    script_path = os.path.join(
-        REPO_ROOT, ".agents", "skills", "square-post", "scripts", "post-image.mjs"
-    )
-    proc = subprocess.run(
-        ["node", script_path, "--text", text, "--images", image_path],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        timeout=90,
-    )
-    combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
-    if proc.returncode != 0:
-        raise RuntimeError(f"post-image.mjs failed (exit {proc.returncode}): {combined}")
 
-    post_id = "unavailable"
-    post_url = "unavailable"
-    for line in combined.splitlines():
-        if line.startswith("ID: "):
-            post_id = line[4:].strip()
-        elif line.startswith("Link: "):
-            post_url = line[6:].strip()
-    return post_id, post_url
+def execute_anomaly_publish(
+    *,
+    lead: dict[str, Any],
+    mode: str,
+    regime: str,
+    template_id: str,
+    cashtags: list[str],
+    post_text: str,
+    chart_png_path: str,
+    state: dict[str, Any],
+    state_path: str,
+    published_dir: str,
+    now: datetime.datetime,
+    publish_fn=publish_post,
+    telegram_fn=None,
+) -> dict[str, Any]:
+    """Publish once (zero retries), handle HTTP 504 as published_without_id,
+    stop cleanly on sensitive-word 20002/20022, archive, and update state."""
+    result = publish_to_square(post_text, chart_png_path, publish_fn=publish_fn)
+    status = result.get("status")
+
+    if status == "sensitive_word_blocked":
+        err_code = result.get("error_code")
+        print(
+            f"[BLOCKED] Binance Square rejected ${lead['base']} draft due to sensitive-word policy "
+            f"(code {err_code}). Stopping cleanly without retry.",
+            file=sys.stderr,
+        )
+        return result
+
+    if status not in ("published", "published_without_id"):
+        raise RuntimeError(
+            f"Binance Square publish failed (status={status}, code={result.get('error_code')}): "
+            f"{result.get('raw_output', '')}"
+        )
+
+    post_id = result.get("post_id") or "unavailable"
+    post_url = result.get("post_url") or "unavailable"
+    pub_utc = iso_utc(utc_now())
+    today_utc = now.strftime("%Y-%m-%d")
+
+    if status == "published_without_id":
+        print(
+            "[WARN] HTTP 504 / ID unavailable on /content/add — treating as published_without_id "
+            "(NOT retrying to prevent duplicate posts)."
+        )
+    else:
+        print(f"[SUCCESS] Published Anomaly Radar post -> ID: {post_id} | Link: {post_url}")
+
+    vn_tz = datetime.timezone(datetime.timedelta(hours=7))
+    now_vn = now.astimezone(vn_tz)
+    slug = f"anomaly_{now_vn.strftime('%Y-%m-%d_%H%M')}_{lead['base'].lower()}"
+    os.makedirs(published_dir, exist_ok=True)
+    dest_md = os.path.join(published_dir, f"{slug}.md")
+    dest_png = os.path.join(published_dir, f"{slug}.png")
+
+    archive_md = (
+        f"{post_text.strip()}\n\n"
+        f"---\n"
+        f"Published-At-UTC: {pub_utc}\n"
+        f"Publish-Status: {status}\n"
+        f"Post-ID: {post_id}\n"
+        f"Post-URL: {post_url}\n"
+        f"Tier: Anomaly-Radar ({mode} / {regime} / {template_id})\n"
+    )
+    with open(dest_md, "w", encoding="utf-8") as fh:
+        fh.write(archive_md)
+    if chart_png_path and os.path.isfile(chart_png_path):
+        shutil.copy2(chart_png_path, dest_png)
+    rel_dest = os.path.relpath(dest_md, REPO_ROOT) if dest_md.startswith(REPO_ROOT) else dest_md
+    print(f"[SUCCESS] Archived to {rel_dest}")
+
+    daily_count = int(state.get("daily_count") or 0)
+    daily_funding_count = int(state.get("daily_funding_count") or 0)
+    state["date_utc"] = today_utc
+    state["daily_count"] = daily_count + 1
+    state["daily_funding_count"] = daily_funding_count + (
+        1 if mode == "perp_funding" else 0
+    )
+    state["last_post_utc"] = pub_utc
+
+    cooldowns = state.get("coin_cooldowns") or {}
+    cooldowns[lead["base"]] = pub_utc
+    pruned_cooldowns = {}
+    for k, v in cooldowns.items():
+        ts = parse_iso_utc(v)
+        if ts and (now - ts).total_seconds() < 48 * 3600:
+            pruned_cooldowns[k] = v
+    state["coin_cooldowns"] = pruned_cooldowns
+
+    tpl_cutoff = now - datetime.timedelta(hours=72)
+    tpl_hist = [
+        entry
+        for entry in (state.get("template_history") or [])
+        if isinstance(entry, dict)
+        and (parse_iso_utc(entry.get("used_at_utc")) or now) >= tpl_cutoff
+    ]
+    tpl_hist.append({"id": template_id, "used_at_utc": pub_utc})
+    state["template_history"] = tpl_hist[-40:]
+
+    history = state.get("history") or []
+    history.append(
+        {
+            "published_at_utc": pub_utc,
+            "publish_status": status,
+            "coin": lead["base"],
+            "mode": mode,
+            "regime": regime,
+            "template_id": template_id,
+            "cashtags": cashtags,
+            "post_id": post_id,
+            "post_url": post_url,
+            "archive_file": rel_dest,
+        }
+    )
+    state["history"] = history[-30:]
+    save_state(state_path, state)
+    print(f"[SUCCESS] Updated {os.path.relpath(state_path, REPO_ROOT) if state_path.startswith(REPO_ROOT) else state_path}")
+
+    metric_summary = (
+        f"1h: {format_pct(lead.get('change_1h_pct'), 2)} | 24h Vol: {format_compact_usd(lead.get('quote_vol_24h'))}"
+        if mode == "spot_1h"
+        else f"Funding 8h-eq: {format_funding_hero(lead.get('funding_8h_eq_pct'))} | OI: {format_compact_usd(lead.get('open_interest_usd'))}"
+    )
+    status_note = (
+        " (HTTP 504: published_without_id, no retry)"
+        if status == "published_without_id"
+        else ""
+    )
+    tg_msg = (
+        f"🚨 Anomaly Radar v3.2 Published{status_note} ({state['daily_count']}/{MAX_DAILY_ANOMALIES} UTC)\n"
+        f"Coin: ${lead['base']} ({regime})\n"
+        f"Signal: {metric_summary}\n"
+        f"Link: {post_url}"
+    )
+    if telegram_fn is not None:
+        telegram_fn(tg_msg)
+    return {
+        **result,
+        "archive_md": dest_md,
+        "archive_png": dest_png,
+    }
 
 
 def send_telegram_alert(message: str) -> bool:
@@ -1651,86 +1789,21 @@ def main() -> None:
             print("[DRY-RUN COMPLETE] Skipped Binance Square publish, Telegram, and state update.")
             sys.exit(0)
 
-        post_id, post_url = publish_to_square(post_text, chart_png_path)
-        pub_utc = iso_utc(utc_now())
-        print(f"[SUCCESS] Published Anomaly Radar post -> ID: {post_id} | Link: {post_url}")
-
-        vn_tz = datetime.timezone(datetime.timedelta(hours=7))
-        now_vn = now.astimezone(vn_tz)
-        slug = f"anomaly_{now_vn.strftime('%Y-%m-%d_%H%M')}_{lead['base'].lower()}"
-        published_dir = os.path.join(REPO_ROOT, "queue", "published")
-        os.makedirs(published_dir, exist_ok=True)
-        dest_md = os.path.join(published_dir, f"{slug}.md")
-        dest_png = os.path.join(published_dir, f"{slug}.png")
-
-        archive_md = (
-            f"{post_text.strip()}\n\n"
-            f"---\n"
-            f"Published-At-UTC: {pub_utc}\n"
-            f"Post-ID: {post_id}\n"
-            f"Post-URL: {post_url}\n"
-            f"Tier: Anomaly-Radar ({mode} / {regime} / {template_id})\n"
+        execute_anomaly_publish(
+            lead=lead,
+            mode=mode,
+            regime=regime,
+            template_id=template_id,
+            cashtags=cashtags,
+            post_text=post_text,
+            chart_png_path=chart_png_path,
+            state=state,
+            state_path=state_path,
+            published_dir=os.path.join(REPO_ROOT, "queue", "published"),
+            now=now,
+            publish_fn=publish_post,
+            telegram_fn=send_telegram_alert,
         )
-        with open(dest_md, "w", encoding="utf-8") as fh:
-            fh.write(archive_md)
-        shutil.copy2(chart_png_path, dest_png)
-        print(f"[SUCCESS] Archived to {os.path.relpath(dest_md, REPO_ROOT)}")
-
-        state["date_utc"] = today_utc
-        state["daily_count"] = daily_count + 1
-        state["daily_funding_count"] = daily_funding_count + (
-            1 if mode == "perp_funding" else 0
-        )
-        state["last_post_utc"] = pub_utc
-        cooldowns = state.get("coin_cooldowns") or {}
-        cooldowns[lead["base"]] = pub_utc
-        pruned_cooldowns = {}
-        for k, v in cooldowns.items():
-            ts = parse_iso_utc(v)
-            if ts and (now - ts).total_seconds() < 48 * 3600:
-                pruned_cooldowns[k] = v
-        state["coin_cooldowns"] = pruned_cooldowns
-
-        tpl_cutoff = now - datetime.timedelta(hours=72)
-        tpl_hist = [
-            entry
-            for entry in (state.get("template_history") or [])
-            if isinstance(entry, dict)
-            and (parse_iso_utc(entry.get("used_at_utc")) or now) >= tpl_cutoff
-        ]
-        tpl_hist.append({"id": template_id, "used_at_utc": pub_utc})
-        state["template_history"] = tpl_hist[-40:]
-
-        history = state.get("history") or []
-        history.append(
-            {
-                "published_at_utc": pub_utc,
-                "coin": lead["base"],
-                "mode": mode,
-                "regime": regime,
-                "template_id": template_id,
-                "cashtags": cashtags,
-                "post_id": post_id,
-                "post_url": post_url,
-                "archive_file": os.path.relpath(dest_md, REPO_ROOT),
-            }
-        )
-        state["history"] = history[-30:]
-        save_state(state_path, state)
-        print(f"[SUCCESS] Updated {os.path.relpath(state_path, REPO_ROOT)}")
-
-        metric_summary = (
-            f"1h: {format_pct(lead.get('change_1h_pct'), 2)} | 24h Vol: {format_compact_usd(lead.get('quote_vol_24h'))}"
-            if mode == "spot_1h"
-            else f"Funding 8h-eq: {format_funding_hero(lead.get('funding_8h_eq_pct'))} | OI: {format_compact_usd(lead.get('open_interest_usd'))}"
-        )
-        tg_msg = (
-            f"🚨 Anomaly Radar v3.1 Published ({state['daily_count']}/{MAX_DAILY_ANOMALIES} UTC)\n"
-            f"Coin: ${lead['base']} ({regime})\n"
-            f"Signal: {metric_summary}\n"
-            f"Link: {post_url}"
-        )
-        send_telegram_alert(tg_msg)
     finally:
         if not args.dry_run:
             shutil.rmtree(os.path.dirname(draft_md_path), ignore_errors=True)

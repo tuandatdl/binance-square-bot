@@ -430,7 +430,7 @@ def build_market_snapshot(spot_24hr, hl_payload) -> dict:
     except Exception as exc:
         print(f"[WARN] Failed to update market_history.json (non-fatal): {exc}", file=sys.stderr)
 
-    # 6. Macro & On-chain metrics (fault-isolated per source, never crashes pipeline)
+    # 6. Macro, On-chain, Options & Prediction Markets (fault-isolated per source, never crashes pipeline)
     try:
         macro_onchain = fetch_macro_onchain()
     except Exception as exc:
@@ -440,6 +440,8 @@ def build_market_snapshot(spot_24hr, hl_payload) -> dict:
             "fear_greed": None,
             "stablecoins": None,
             "dex_volume": None,
+            "deribit_options": None,
+            "polymarket_odds": [],
         }
 
     return {
@@ -484,12 +486,16 @@ def main() -> None:
     macro = snapshot.get("macro_onchain") or {}
     fg = macro.get("fear_greed") or {}
     sc = macro.get("stablecoins") or {}
+    opt = macro.get("deribit_options") or {}
+    poly = macro.get("polymarket_odds") or []
     print(
         f"Summary: {len(snapshot['major_pairs'])} major pairs, "
         f"{len(snapshot['top_spot_movers'])} top spot movers, "
         f"{len(snapshot['top_futures_funding'])} top futures funding pairs | "
         f"F&G={fg.get('value')} ({fg.get('classification')}), "
-        f"Stablecoin 7d={sc.get('stablecoin_7d_change_usd')}."
+        f"Stablecoin 7d={sc.get('stablecoin_7d_change_usd')}, "
+        f"BTC DVOL={opt.get('btc_dvol')}, MaxPain={opt.get('btc_max_pain_usd')} ({opt.get('btc_max_pain_expiry')}), "
+        f"P/C OI={opt.get('btc_put_call_oi_ratio')}, Polymarket={len(poly)} events."
     )
 
 

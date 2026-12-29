@@ -518,6 +518,101 @@ def _macro_short_note(macro: dict[str, Any] | None) -> str:
     return " and ".join(parts)
 
 
+def _format_strike_compact(strike_usd: float | None) -> str:
+    if strike_usd is None:
+        return ""
+    s = float(strike_usd)
+    if s >= 1000:
+        k = s / 1000.0
+        return f"${k:.0f}K" if abs(k - round(k)) < 0.05 else f"${k:.1f}K"
+    return f"${s:,.0f}"
+
+
+def _shorten_prediction_question(question: str, max_len: int = 48) -> str:
+    """Compact a prediction-market question cleanly while removing any third-party brand names."""
+    q = re.sub(r"(?i)\b(?:polymarket|deribit)\b", "", question or "").strip()
+    q = re.sub(r"^Will\s+(?:there\s+be\s+|the\s+)?", "", q, flags=re.IGNORECASE).rstrip("?").strip()
+    q = re.sub(r"\s+", " ", q)
+    if len(q) <= max_len:
+        return q
+    cut = q[: max_len - 1].rsplit(" ", 1)[0].rstrip(",;:-")
+    return (cut or q[: max_len - 1]) + "…"
+
+
+def _build_options_prediction_header(macro: dict[str, Any] | None) -> str:
+    """Build 1 compact private Telegram header line for Options & Prediction Markets (non-None only)."""
+    if not isinstance(macro, dict):
+        return ""
+    sections: list[str] = []
+
+    opt = macro.get("deribit_options")
+    if isinstance(opt, dict):
+        opt_bits: list[str] = []
+        if opt.get("btc_dvol") is not None:
+            dvol_str = f"DVOL {float(opt['btc_dvol']):.1f}"
+            chg = opt.get("btc_dvol_change_24h")
+            direction = opt.get("btc_dvol_direction")
+            if chg is not None and direction == "flat":
+                dvol_str += " (flat)"
+            elif chg is not None:
+                dvol_str += f" ({float(chg):+.1f} 24h)"
+            opt_bits.append(dvol_str)
+        if opt.get("btc_put_call_oi_ratio") is not None:
+            opt_bits.append(f"P/C OI {float(opt['btc_put_call_oi_ratio']):.2f}")
+        if opt.get("btc_max_pain_usd") is not None:
+            exp = opt.get("btc_max_pain_expiry")
+            exp_txt = f" ({exp})" if exp else ""
+            opt_bits.append(
+                f"Max Pain {_format_strike_compact(opt['btc_max_pain_usd'])}{exp_txt}"
+            )
+        if opt_bits:
+            sections.append("BTC Options: " + " · ".join(opt_bits))
+
+    poly = macro.get("polymarket_odds")
+    if isinstance(poly, list) and poly:
+        odds_bits: list[str] = []
+        for ev in poly[:2]:
+            if not isinstance(ev, dict):
+                continue
+            q = _shorten_prediction_question(str(ev.get("question") or ""), max_len=42)
+            prob = ev.get("yes_prob_pct")
+            if q and prob is not None:
+                odds_bits.append(f"{q} ({float(prob):.0f}%)")
+        if odds_bits:
+            sections.append("Prediction Odds: " + " · ".join(odds_bits))
+
+    return " | ".join(sections)
+
+
+def _build_neutral_alpha_clause(macro: dict[str, Any] | None) -> str:
+    """Build 1 strictly neutral clause for Binance Square copy-paste posts (NEVER names Deribit/Polymarket)."""
+    if not isinstance(macro, dict):
+        return ""
+    opt = macro.get("deribit_options")
+    if isinstance(opt, dict):
+        bits: list[str] = []
+        if opt.get("btc_dvol") is not None:
+            bits.append(f"DVOL near {float(opt['btc_dvol']):.1f}")
+        if opt.get("btc_put_call_oi_ratio") is not None:
+            bits.append(f"{float(opt['btc_put_call_oi_ratio']):.2f} P/C OI")
+        if opt.get("btc_max_pain_usd") is not None:
+            exp = opt.get("btc_max_pain_expiry")
+            exp_txt = f" ({exp})" if exp else ""
+            bits.append(
+                f"{_format_strike_compact(opt['btc_max_pain_usd'])} max pain{exp_txt}"
+            )
+        if bits:
+            return "BTC options positioning shows " + ", ".join(bits[:3])
+
+    poly = macro.get("polymarket_odds")
+    if isinstance(poly, list) and poly:
+        top = poly[0]
+        if isinstance(top, dict) and top.get("question") and top.get("yes_prob_pct") is not None:
+            short_q = _shorten_prediction_question(str(top["question"]), max_len=52)
+            return f"prediction markets price {float(top['yes_prob_pct']):.0f}% odds on '{short_q}'"
+    return ""
+
+
 def build_comments_for_coin(
     coin: dict[str, Any],
     btc: dict[str, Any],
@@ -539,7 +634,6 @@ def build_comments_for_coin(
     flow_txt = _flow_clause(coin)
     flow_suffix = f" ({flow_txt})" if flow_txt else ""
     macro_note = _macro_short_note(macro)
-    macro_tail = f" Even with {macro_note}," if macro_note else ""
 
     variant = (day_ordinal + slot_index) % 2
     vol_str = format_compact_usd(vol_24h)
@@ -549,31 +643,32 @@ def build_comments_for_coin(
         if variant == 0:
             c1 = (
                 f"Clean spot-driven expansion on {tag} ({pct_str} in 24h) on {vol_str} Binance Spot volume near {px}{flow_suffix}. "
-                f"When buyers consistently lift offers while $BTC sits {btc_24h} around {btc_px}, momentum tends to be much stickier than thin-book pumps."
+                f"When buyers consistently lift offers while $BTC sits {btc_24h} around {btc_px}, momentum tends to hold better than thin-book pumps."
             )
+            lead_in = f"Even with {macro_note}, selective" if macro_note else "Selective"
             c2 = (
-                f"Real orderflow backing {tag} today{flow_suffix}.{macro_tail} "
-                f"selective liquidity is clearly chasing {tag} — key watch into US hours is whether hourly volume stays above average or fades into consolidation."
+                f"Real orderflow is backing {tag} today{flow_suffix}. "
+                f"{lead_in} liquidity is clearly chasing {tag} — the key watch into US hours is whether hourly volume stays above average or fades into consolidation."
             )
         else:
             c1 = (
-                f"Hard to ignore the spot tape on {tag}: {pct_str} around {px} with {vol_str} in 24h turnover{flow_suffix}. "
+                f"It is hard to ignore the spot tape on {tag}: {pct_str} around {px} with {vol_str} in 24h turnover{flow_suffix}. "
                 f"Contrasted with a calm $BTC ({btc_24h} near {btc_px}), this reads like active spot accumulation rather than a leverage wick."
             )
             c2 = (
-                f"Watching if {tag} can hold its breakout structure above {px} while orderflow stays buyer-led{flow_suffix}. "
-                f"Spot-backed leaders usually show their hand on the first shallow retest — tracking continuation or waiting for a pullback?"
+                f"Watching whether {tag} can hold its breakout structure above {px} while orderflow stays buyer-led{flow_suffix}. "
+                f"Spot-backed leaders usually show their hand on the first shallow retest — are you tracking continuation or waiting for a pullback?"
             )
         return [c1, c2]
 
     if regime == "SHORT_SQUEEZE":
         c1 = (
-            f"Classic squeeze dynamics on {tag} around {px}: {pct_str} 24h with {format_funding_8h(f8)} market perp funding across {format_compact_usd(oi)} OI{flow_suffix}. "
+            f"Classic squeeze dynamics on {tag} around {px}: {pct_str} over 24h with {format_funding_8h(f8)} market perp funding across {format_compact_usd(oi)} OI{flow_suffix}. "
             f"Bears paying steep carry into green candles usually fuel fast repricing while $BTC holds near {btc_px}."
         )
         c2 = (
-            f"Key watch on {tag} now is post-squeeze follow-through — once short covering slows, "
-            f"real spot bids ({vol_str} 24h vol) have to step in to defend {px}. Curious if funding normalizes before the next move."
+            f"The key watch on {tag} now is post-squeeze follow-through — once short covering slows, "
+            f"real spot bids ({vol_str} 24h vol) have to step in to defend {px}. Curious whether funding normalizes before the next move."
         )
         return [c1, c2]
 
@@ -585,17 +680,18 @@ def build_comments_for_coin(
         )
         if variant == 0:
             c1 = (
-                f"Crowded short tape on {tag} right now — market perp funding sits at {format_funding_8h(f8)} "
+                f"Downside positioning is crowded on {tag} right now — market perp funding sits at {format_funding_8h(f8)} "
                 f"across {format_compact_usd(oi)} OI{spot_clause}{flow_suffix}. "
-                f"With $BTC calm near {btc_px}, bears need immediate downside follow-through to justify that carry."
+                f"With $BTC calm near {btc_px}, bears need timely spot weakness to justify that carry."
             )
+            lead_in = f"Even with {macro_note}, paying" if macro_note else "Paying"
             c2 = (
-                f"Tracking {tag} near {px} purely for a funding reset.{macro_tail} "
-                f"paying {format_funding_8h(f8)} on {format_compact_usd(oi)} OI creates heavy unwind risk whenever spot bids show up — how are you reading {tag} here?"
+                f"Tracking {tag} near {px} mainly for a funding reset. "
+                f"{lead_in} {format_funding_8h(f8)} on {format_compact_usd(oi)} OI creates unwind risk whenever spot bids show up — how are you reading {tag} here?"
             )
         else:
             c1 = (
-                f"Derivatives positioning on {tag} is stretched: {format_funding_8h(f8)} perp funding with {format_compact_usd(oi)} OI{flow_suffix}. "
+                f"Derivatives positioning on {tag} looks stretched at {format_funding_8h(f8)} perp funding with {format_compact_usd(oi)} OI{flow_suffix}. "
                 f"Against balanced major pairs ($BTC at {btc_px}), skewed altcoin carry rarely stays extreme for long."
             )
             c2 = (
@@ -606,8 +702,8 @@ def build_comments_for_coin(
 
     if regime == "OVERHEATED_LONGS":
         c1 = (
-            f"Long leverage is heating up on {tag} near {px} — market perp funding jumped to {format_funding_8h(f8)} "
-            f"on {format_compact_usd(oi)} OI{flow_suffix}, far hotter than $BTC around {btc_px}."
+            f"Long leverage is running hot on {tag} near {px}, with market perp funding elevated at {format_funding_8h(f8)} "
+            f"on {format_compact_usd(oi)} OI{flow_suffix} — far hotter than $BTC around {btc_px}."
         )
         c2 = (
             f"When {tag} longs pay {format_funding_8h(f8)}, fresh spot turnover ({vol_str}) needs to stay strong to absorb carry pressure. "
@@ -627,12 +723,12 @@ def build_comments_for_coin(
             )
         else:
             c1 = (
-                f"Headline move on {tag} looks huge ({pct_str} on {vol_str} 24h turnover), but under the hood {flow_txt or 'taker flow is lagging'}. "
+                f"The headline move on {tag} looks huge ({pct_str} on {vol_str} 24h turnover), yet under the hood the tape shows {flow_txt or 'lagging taker flow'}. "
                 f"High-beta spikes with soft taker aggression tend to turn choppy quickly if $BTC ({btc_px}) stays flat."
             )
             c2 = (
-                f"Noticing sellers meeting strength on {tag} around {px} ({flow_txt or 'distribution tape'}). "
-                f"Either buyers reclaim taker control above breakout highs, or range mean-reversion kicks in — which side are you watching?"
+                f"Sellers are meeting strength on {tag} around {px} ({flow_txt or 'distribution tape'}). "
+                f"Either buyers reclaim taker control above recent highs, or range mean-reversion kicks in — which side are you watching?"
             )
         return [c1, c2]
 
@@ -641,15 +737,13 @@ def build_comments_for_coin(
     if move_val >= 0:
         if variant == 0:
             c1 = (
-                f"Active rotation into {tag} ({pct_str} in 24h) backed by {vol_str} in Binance Spot volume near {px}{flow_suffix}. "
+                f"Active rotation into {tag} ({pct_str} in 24h) is backed by {vol_str} in Binance Spot volume near {px}{flow_suffix}. "
                 f"While $BTC holds {btc_24h} around {btc_px}, real eight-figure liquidity shows traders focusing selectively on high-beta books."
             )
+            lead_in = f"Even with {macro_note}, the" if macro_note else "The"
             c2 = (
-                f"With {vol_str} traded on {tag} around {px}{flow_suffix}.{macro_tail} "
-                f"The test into US hours is whether bids defend intraday structure once initial volume cools — tracking continuation or a retest?"
-                if not macro_tail
-                else f"With {vol_str} traded on {tag} around {px}{flow_suffix}.{macro_tail} "
-                f"the test into US hours is whether bids defend intraday structure once initial volume cools — tracking continuation or a retest?"
+                f"{tag} has already printed {vol_str} in 24h turnover around {px}{flow_suffix}. "
+                f"{lead_in} real test into US hours is whether bids defend intraday structure once initial volume cools — are you tracking continuation or a retest?"
             )
         else:
             c1 = (
@@ -658,12 +752,12 @@ def build_comments_for_coin(
             )
             c2 = (
                 f"Orderflow check on {tag} ({flow_txt or vol_str + ' 24h vol'}): "
-                f"holding tight consolidation near {px} usually signals healthier rotation than vertical chases. Watching how volume behaves into the next session."
+                f"tight consolidation near {px} usually signals healthier rotation than vertical chases. Watching how volume behaves into the next session."
             )
     else:
         if variant == 0:
             c1 = (
-                f"Heavy two-way repricing on {tag} ({pct_str} in 24h) on {vol_str} Binance Spot turnover near {px}{flow_suffix}, "
+                f"Heavy two-way repricing is underway on {tag} ({pct_str} in 24h) on {vol_str} Binance Spot turnover near {px}{flow_suffix}, "
                 f"diverging from $BTC ({btc_24h} at {btc_px}). Watching whether spot bids start absorbing supply here."
             )
             c2 = (
@@ -672,11 +766,11 @@ def build_comments_for_coin(
             )
         else:
             c1 = (
-                f"Sharp pullback on {tag} ({pct_str} near {px} on {vol_str} turnover){flow_suffix} even as $BTC stays near {btc_px}. "
+                f"{tag} is seeing a sharp pullback ({pct_str} near {px} on {vol_str} turnover){flow_suffix} even as $BTC stays near {btc_px}. "
                 f"High-volume drawdowns usually mark either forced unwinds or early dip absorption."
             )
             c2 = (
-                f"Keeping {tag} on watch around {px} — waiting to see taker buy balance stabilize before calling a floor. "
+                f"Keeping {tag} on watch around {px} and waiting for taker buy balance to stabilize before calling a floor. "
                 f"Are you watching {tag} for a bounce or staying patient?"
             )
     return [c1, c2]
@@ -709,7 +803,12 @@ def build_manual_widget_post(
         intel_bits.append("price cleared its 7-day high")
     if of.get("oi_delta_4h_pct") is not None:
         intel_bits.append(f"4h perp OI shifted {format_pct(of['oi_delta_4h_pct'], 1)}")
-    if spotlight.get("open_interest_usd") and spotlight.get("funding_8h_eq_pct") is not None:
+
+    # Weave neutral BTC options positioning / prediction-market context (NEVER names Deribit/Polymarket)
+    alpha_clause = _build_neutral_alpha_clause(macro)
+    if alpha_clause:
+        intel_bits.append(alpha_clause)
+    elif spotlight.get("open_interest_usd") and spotlight.get("funding_8h_eq_pct") is not None:
         intel_bits.append(
             f"market perp funding reads {format_funding_8h(spotlight['funding_8h_eq_pct'])} on {format_compact_usd(spotlight['open_interest_usd'])} OI"
         )
@@ -719,7 +818,7 @@ def build_manual_widget_post(
         intel_bits.append(f"broader sentiment shows {macro_note}")
 
     context_block = (
-        "Tape check: " + "; ".join(intel_bits[:3]) + ".\n\n"
+        "Tape check: " + "; ".join(intel_bits[:4]) + ".\n\n"
         if intel_bits
         else ""
     )
@@ -806,7 +905,7 @@ def validate_telegram_html(chunk: str, max_chars: int = 4000) -> None:
 
 
 def assemble_copilot_message(brief: dict[str, Any]) -> str:
-    """Assemble the complete 3-part Daily Manual Copilot v3 briefing in Telegram HTML."""
+    """Assemble the complete 3-part Daily Manual Copilot v3.2 briefing in Telegram HTML."""
     btc = brief["btc"]
     top3 = brief["top3"]
     spotlight = brief["spotlight"]
@@ -842,7 +941,7 @@ def assemble_copilot_message(brief: dict[str, Any]) -> str:
         macro_bits.append(f"DEX 24h: {format_compact_usd(dx['dex_vol_24h_usd'])}{dx_chg}")
 
     header_lines: list[str] = [
-        f"<b>🚀 DAILY MANUAL COPILOT v3 — {h(brief['timestamp_vn'])} ({h(brief['timestamp_utc'])})</b>",
+        f"<b>🚀 DAILY MANUAL COPILOT v3.2 — {h(brief['timestamp_vn'])} ({h(brief['timestamp_utc'])})</b>",
         h(
             f"📊 Market Anchor: $BTC {format_price(btc['price'])} ({format_pct(btc['change_24h_pct'], 1)} 24h, "
             f"Spot Vol {format_compact_usd(btc['quote_vol_24h'])}, "
@@ -851,6 +950,10 @@ def assemble_copilot_message(brief: dict[str, Any]) -> str:
     ]
     if macro_bits:
         header_lines.append("🌐 " + h("Macro & On-chain: " + " · ".join(macro_bits)))
+
+    opt_pred_header = _build_options_prediction_header(macro)
+    if opt_pred_header:
+        header_lines.append("🎯 " + h("Options & Prediction Markets: " + opt_pred_header))
 
     blocks: list[str] = [
         "\n".join(header_lines),

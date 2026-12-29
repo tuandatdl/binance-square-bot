@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""Free Public Macro, On-chain & Binance Opportunities Intelligence Module.
+"""Free Public Macro, On-chain, Options, Prediction Markets & Binance Opportunities Module.
 
 100% free ($0), zero API keys, pure Python stdlib. Every source has an 8s timeout
 and independent try/except isolation — a failure in any source returns None (or []
-for announcements) and NEVER crashes the pipeline.
+for list endpoints) and NEVER crashes the pipeline.
 
 Sources:
   1. DefiLlama Stablecoins (https://stablecoins.llama.fi/stablecoincharts/all)
   2. DefiLlama DEX Volume (https://api.llama.fi/overview/dexs)
   3. Alternative.me Fear & Greed Index (https://api.alternative.me/fng/?limit=2)
-  4. Binance CMS Announcements (catalogId=48 & catalogId=93) for CreatorPad,
+  4. Deribit Public Options REST (DVOL, Put/Call OI, Max Pain, 25d IV Skew proxy)
+  5. Polymarket Public Gamma API (active high-liquidity Crypto/Fed/Macro/ETF odds)
+  6. Binance CMS Announcements (catalogId=48 & catalogId=93) for CreatorPad,
      Write to Earn, Launchpool, and Megadrop opportunities.
 """
 
 from __future__ import annotations
 
+import collections
 import datetime
 import json
+import re
 import urllib.request
 from typing import Any
 
@@ -26,6 +30,21 @@ DEX_VOLUME_URL = (
     "?excludeTotalDataChart=true&excludeTotalDataChartBreakdown=true"
 )
 FEAR_GREED_URL = "https://api.alternative.me/fng/?limit=2"
+
+DERIBIT_API_BASE = "https://www.deribit.com/api/v2/public"
+DERIBIT_DVOL_DEADBAND = 0.5
+
+POLYMARKET_GAMMA_URL = (
+    "https://gamma-api.polymarket.com/markets"
+    "?active=true&closed=false&order=volume24hr&ascending=false&limit=30"
+)
+POLYMARKET_MIN_TOTAL_VOL_USD = 100_000.0
+POLYMARKET_MIN_24H_VOL_USD = 25_000.0
+POLYMARKET_TOPIC_RE = re.compile(
+    r"\b(?:bitcoin|btc|ethereum|eth|solana|sol|fed|fomc|interest\s+rates?|rate\s+cuts?|etfs?|crypto)\b",
+    re.IGNORECASE,
+)
+
 BINANCE_CMS_URLS = (
     "https://www.binance.com/bapi/composite/v1/public/cms/article/list/query"
     "?type=1&catalogId=48&pageNo=1&pageSize=12",
@@ -99,7 +118,6 @@ def fetch_stablecoin_metrics() -> dict[str, Any] | None:
         if latest_mcap is None or latest_mcap <= 0:
             return None
 
-        # Find point ~7 days ago (604,800 seconds)
         prev_row = None
         if latest_ts is not None:
             target_ts = latest_ts - (7 * 86400)
@@ -185,6 +203,369 @@ def fetch_fear_greed() -> dict[str, Any] | None:
         return None
 
 
+def compute_dvol_metrics(
+    dvol_rows: list[list[Any]] | None,
+    deadband: float = DERIBIT_DVOL_DEADBAND,
+) -> dict[str, Any]:
+    """Compute DVOL value, 24h delta, and deadband-classified direction from Deribit OHLC rows.
+
+    Each row is [timestamp_ms, open, high, low, close].
+    If |delta| < deadband (default 0.5), direction is strictly 'flat'.
+    """
+    if not isinstance(dvol_rows, list) or not dvol_rows:
+        return {"dvol": None, "change_24h": None, "direction": None}
+
+    valid = []
+    for row in dvol_rows:
+        if not isinstance(row, list) or len(row) < 5:
+            continue
+        ts_ms = _to_float(row[0])
+        close_val = _to_float(row[4])
+        if ts_ms is not None and close_val is not None:
+            valid.append((int(ts_ms), close_val))
+
+    if not valid:
+        return {"dvol": None, "change_24h": None, "direction": None}
+
+    valid.sort(key=lambda x: x[0])
+    latest_ts, latest_val = valid[-1]
+    target_24h_ms = latest_ts - 24 * 3600 * 1000
+
+    # Locate closest point to 24h ago (requiring at least 18h separation to avoid noise)
+    best_prev = None
+    best_diff = None
+    for ts, val in valid[:-1]:
+        if latest_ts - ts < 18 * 3600 * 1000:
+            continue
+        diff = abs(ts - target_24h_ms)
+        if best_diff is None or diff < best_diff:
+            best_diff = diff
+            best_prev = val
+
+    delta = round(latest_val - best_prev, 2) if best_prev is not None else None
+    direction = None
+    if delta is not None:
+        if abs(delta) < deadband:
+            direction = "flat"
+        elif delta > 0:
+            direction = "up"
+        else:
+            direction = "down"
+
+    return {
+        "dvol": round(latest_val, 2),
+        "change_24h": delta,
+        "direction": direction,
+    }
+
+
+def _parse_deribit_expiry(exp_str: str) -> datetime.date | None:
+    try:
+        return datetime.datetime.strptime(exp_str.upper(), "%d%b%y").date()
+    except ValueError:
+        return None
+
+
+def compute_options_metrics(
+    book_summary: list[dict[str, Any]] | None,
+    spot_price: float | None = None,
+    now_utc: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Compute Put/Call OI ratio, primary expiry Max Pain, and 25d OTM IV skew proxy
+    from Deribit get_book_summary_by_currency option rows."""
+    empty = {
+        "btc_put_call_oi_ratio": None,
+        "btc_max_pain_usd": None,
+        "btc_max_pain_expiry": None,
+        "btc_max_pain_expiry_iso": None,
+        "btc_iv_skew_25d_proxy": None,
+    }
+    if not isinstance(book_summary, list) or not book_summary:
+        return empty
+
+    now_date = (now_utc or datetime.datetime.now(datetime.timezone.utc)).date()
+
+    total_put_oi = 0.0
+    total_call_oi = 0.0
+    by_expiry: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    expiry_oi: dict[str, float] = collections.defaultdict(float)
+    inferred_spot: float | None = spot_price
+
+    for row in book_summary:
+        if not isinstance(row, dict):
+            continue
+        inst = str(row.get("instrument_name") or "")
+        parts = inst.split("-")
+        if len(parts) != 4:
+            continue
+        _, exp_raw, strike_raw, opt_type = parts
+        opt_type = opt_type.upper()
+        if opt_type not in ("C", "P"):
+            continue
+        strike = _to_float(strike_raw)
+        oi = _to_float(row.get("open_interest"))
+        if strike is None or strike <= 0:
+            continue
+        oi_val = max(0.0, oi) if oi is not None else 0.0
+        mark_iv = _to_float(row.get("mark_iv"))
+
+        if inferred_spot is None:
+            cand_px = _to_float(row.get("estimated_delivery_price")) or _to_float(
+                row.get("underlying_price")
+            )
+            if cand_px is not None and cand_px > 0:
+                inferred_spot = cand_px
+
+        if opt_type == "P":
+            total_put_oi += oi_val
+        else:
+            total_call_oi += oi_val
+
+        by_expiry[exp_raw].append(
+            {
+                "strike": strike,
+                "type": opt_type,
+                "oi": oi_val,
+                "mark_iv": mark_iv,
+            }
+        )
+        expiry_oi[exp_raw] += oi_val
+
+    pc_ratio = round(total_put_oi / total_call_oi, 2) if total_call_oi > 0 else None
+
+    # Choose nearest liquid expiry with largest OI:
+    # 1) Expiries within 0..14 days with OI > 0 -> pick largest OI (e.g., weekly Friday)
+    # 2) Fallback: expiries within 0..45 days with OI > 0 -> pick largest OI
+    # 3) Fallback: all expiries with OI > 0 -> pick largest OI
+    parsed_expiries: list[tuple[str, datetime.date, float, int]] = []
+    for exp_raw, tot_oi in expiry_oi.items():
+        if tot_oi <= 0:
+            continue
+        exp_date = _parse_deribit_expiry(exp_raw)
+        if exp_date is None:
+            continue
+        dte = (exp_date - now_date).days
+        parsed_expiries.append((exp_raw, exp_date, tot_oi, dte))
+
+    if not parsed_expiries:
+        return {**empty, "btc_put_call_oi_ratio": pc_ratio}
+
+    near_14d = [e for e in parsed_expiries if 0 <= e[3] <= 14]
+    near_45d = [e for e in parsed_expiries if 0 <= e[3] <= 45]
+    pool = near_14d or near_45d or parsed_expiries
+    primary_exp_raw, primary_exp_date, _, _ = max(pool, key=lambda e: (e[2], -abs(e[3])))
+    primary_rows = by_expiry[primary_exp_raw]
+
+    # Exact Max Pain: strike minimizing sum of option buyers' intrinsic payout
+    strikes = sorted({r["strike"] for r in primary_rows if r["oi"] > 0})
+    max_pain_strike: float | None = None
+    if strikes:
+        best_payout: float | None = None
+        for settle_px in strikes:
+            payout = 0.0
+            for r in primary_rows:
+                oi_v = r["oi"]
+                if oi_v <= 0:
+                    continue
+                if r["type"] == "C" and settle_px > r["strike"]:
+                    payout += (settle_px - r["strike"]) * oi_v
+                elif r["type"] == "P" and r["strike"] > settle_px:
+                    payout += (r["strike"] - settle_px) * oi_v
+            if best_payout is None or payout < best_payout:
+                best_payout = payout
+                max_pain_strike = settle_px
+
+    # 25d IV Skew proxy: avg mark_iv of 10-15% OTM Puts minus avg mark_iv of 10-15% OTM Calls
+    iv_skew_proxy: float | None = None
+    if inferred_spot is not None and inferred_spot > 0:
+        put_ivs = [
+            r["mark_iv"]
+            for r in primary_rows
+            if r["type"] == "P"
+            and r["mark_iv"] is not None
+            and r["mark_iv"] > 0
+            and 0.85 <= round(r["strike"] / inferred_spot, 6) <= 0.90
+        ]
+        call_ivs = [
+            r["mark_iv"]
+            for r in primary_rows
+            if r["type"] == "C"
+            and r["mark_iv"] is not None
+            and r["mark_iv"] > 0
+            and 1.10 <= round(r["strike"] / inferred_spot, 6) <= 1.15
+        ]
+        if put_ivs and call_ivs:
+            avg_put_iv = sum(put_ivs) / len(put_ivs)
+            avg_call_iv = sum(call_ivs) / len(call_ivs)
+            iv_skew_proxy = round(avg_put_iv - avg_call_iv, 2)
+
+    expiry_label = f"{primary_exp_date.strftime('%b')} {primary_exp_date.day}"
+    return {
+        "btc_put_call_oi_ratio": pc_ratio,
+        "btc_max_pain_usd": round(max_pain_strike, 2) if max_pain_strike is not None else None,
+        "btc_max_pain_expiry": expiry_label,
+        "btc_max_pain_expiry_iso": primary_exp_date.isoformat(),
+        "btc_iv_skew_25d_proxy": iv_skew_proxy,
+    }
+
+
+def fetch_deribit_options(now_utc: datetime.datetime | None = None) -> dict[str, Any] | None:
+    """Fetch public Deribit BTC (and ETH DVOL) options metrics safely; returns None if all fail."""
+    now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    now_ms = int(now.timestamp() * 1000)
+    start_ms = now_ms - 36 * 3600 * 1000
+
+    btc_dvol_info = {"dvol": None, "change_24h": None, "direction": None}
+    eth_dvol_info = {"dvol": None, "change_24h": None, "direction": None}
+    spot_price: float | None = None
+    opt_metrics = {
+        "btc_put_call_oi_ratio": None,
+        "btc_max_pain_usd": None,
+        "btc_max_pain_expiry": None,
+        "btc_max_pain_expiry_iso": None,
+        "btc_iv_skew_25d_proxy": None,
+    }
+
+    try:
+        dvol_url = (
+            f"{DERIBIT_API_BASE}/get_volatility_index_data"
+            f"?currency=BTC&start_timestamp={start_ms}&end_timestamp={now_ms}&resolution=3600"
+        )
+        resp = _get_json(dvol_url)
+        rows = (resp.get("result") or {}).get("data") if isinstance(resp, dict) else None
+        btc_dvol_info = compute_dvol_metrics(rows)
+    except Exception:
+        pass
+
+    try:
+        eth_url = (
+            f"{DERIBIT_API_BASE}/get_volatility_index_data"
+            f"?currency=ETH&start_timestamp={start_ms}&end_timestamp={now_ms}&resolution=3600"
+        )
+        resp = _get_json(eth_url)
+        rows = (resp.get("result") or {}).get("data") if isinstance(resp, dict) else None
+        eth_dvol_info = compute_dvol_metrics(rows)
+    except Exception:
+        pass
+
+    try:
+        idx_resp = _get_json(f"{DERIBIT_API_BASE}/get_index_price?index_name=btc_usd")
+        if isinstance(idx_resp, dict) and isinstance(idx_resp.get("result"), dict):
+            spot_price = _to_float(idx_resp["result"].get("index_price"))
+    except Exception:
+        pass
+
+    try:
+        book_resp = _get_json(
+            f"{DERIBIT_API_BASE}/get_book_summary_by_currency?currency=BTC&kind=option"
+        )
+        book_rows = book_resp.get("result") if isinstance(book_resp, dict) else None
+        opt_metrics = compute_options_metrics(book_rows, spot_price=spot_price, now_utc=now)
+    except Exception:
+        pass
+
+    result = {
+        "btc_dvol": btc_dvol_info["dvol"],
+        "btc_dvol_change_24h": btc_dvol_info["change_24h"],
+        "btc_dvol_direction": btc_dvol_info["direction"],
+        "eth_dvol": eth_dvol_info["dvol"],
+        "eth_dvol_change_24h": eth_dvol_info["change_24h"],
+        "eth_dvol_direction": eth_dvol_info["direction"],
+        **opt_metrics,
+    }
+    if all(v is None for v in result.values()):
+        return None
+    return result
+
+
+def _parse_json_list_field(raw: Any) -> list[Any]:
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return parsed
+        except json.JSONDecodeError:
+            return []
+    return []
+
+
+def filter_polymarket_markets(
+    markets: list[Any] | None,
+    max_items: int = 3,
+) -> list[dict[str, Any]]:
+    """Filter active Polymarket Gamma markets for high-liquidity Crypto/Fed/Macro/ETF odds."""
+    if not isinstance(markets, list) or not markets:
+        return []
+
+    matched: list[dict[str, Any]] = []
+    seen_questions: set[str] = set()
+
+    for m in markets:
+        if not isinstance(m, dict):
+            continue
+        if m.get("closed") is True or m.get("active") is False:
+            continue
+        question = str(m.get("question") or "").strip()
+        if not question or question in seen_questions:
+            continue
+        if not POLYMARKET_TOPIC_RE.search(question):
+            continue
+
+        vol_num = _to_float(m.get("volumeNum")) or 0.0
+        vol_24h = _to_float(m.get("volume24hr")) or 0.0
+        if vol_num < POLYMARKET_MIN_TOTAL_VOL_USD and vol_24h < POLYMARKET_MIN_24H_VOL_USD:
+            continue
+
+        outcomes = [str(o).strip().lower() for o in _parse_json_list_field(m.get("outcomes"))]
+        prices = [_to_float(p) for p in _parse_json_list_field(m.get("outcomePrices"))]
+        yes_prob: float | None = None
+        if outcomes and len(outcomes) == len(prices) and "yes" in outcomes:
+            yes_idx = outcomes.index("yes")
+            if prices[yes_idx] is not None:
+                yes_prob = round(prices[yes_idx] * 100.0, 1)
+        elif prices and prices[0] is not None:
+            yes_prob = round(prices[0] * 100.0, 1)
+
+        if yes_prob is None:
+            continue
+
+        end_date = str(m.get("endDateIso") or "").strip()
+        if not end_date:
+            raw_end = str(m.get("endDate") or "").strip()
+            end_date = raw_end[:10] if len(raw_end) >= 10 else None
+
+        seen_questions.add(question)
+        matched.append(
+            {
+                "question": question,
+                "yes_prob_pct": yes_prob,
+                "volume_24h_usd": round(vol_24h, 2),
+                "end_date": end_date,
+            }
+        )
+
+    # Prioritize live competitive markets (1%..99%) over near-settled markets, then by 24h volume
+    matched.sort(
+        key=lambda x: (
+            1 if 1.0 <= x["yes_prob_pct"] <= 99.0 else 0,
+            x["volume_24h_usd"],
+        ),
+        reverse=True,
+    )
+    return matched[:max_items]
+
+
+def fetch_polymarket_odds(max_items: int = 3) -> list[dict[str, Any]]:
+    """Fetch top active Crypto/Fed/Macro/ETF prediction markets from Polymarket Gamma API."""
+    try:
+        payload = _get_json(POLYMARKET_GAMMA_URL)
+        return filter_polymarket_markets(payload, max_items=max_items)
+    except Exception:
+        return []
+
+
 def fetch_binance_opportunities(max_items: int = 3) -> list[dict[str, Any]]:
     """Scan Binance public CMS announcements (catalogId 48 & 93) for CreatorPad,
     Write to Earn, Launchpool, and Megadrop opportunities.
@@ -255,17 +636,22 @@ def fetch_binance_opportunities(max_items: int = 3) -> list[dict[str, Any]]:
 
 
 def fetch_macro_onchain() -> dict[str, Any]:
-    """Fetch all free public macro & on-chain indicators safely (isolated failures)."""
-    now_utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    """Fetch all free public macro, on-chain, options & prediction-market indicators safely."""
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    now_utc = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     stablecoins = fetch_stablecoin_metrics()
     dex_volume = fetch_dex_metrics()
     fear_greed = fetch_fear_greed()
+    deribit_options = fetch_deribit_options(now_utc=now_dt)
+    polymarket_odds = fetch_polymarket_odds(max_items=3)
 
     return {
         "fetched_at_utc": now_utc,
         "fear_greed": fear_greed,
         "stablecoins": stablecoins,
         "dex_volume": dex_volume,
+        "deribit_options": deribit_options,
+        "polymarket_odds": polymarket_odds,
     }
 
 
