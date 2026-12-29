@@ -634,7 +634,10 @@ def build_comments_for_coin(
                 f"While $BTC holds {btc_24h} around {btc_px}, real eight-figure liquidity shows traders focusing selectively on high-beta books."
             )
             c2 = (
-                f"With {vol_str} traded on {tag} around {px}{flow_suffix},{macro_tail} "
+                f"With {vol_str} traded on {tag} around {px}{flow_suffix}.{macro_tail} "
+                f"The test into US hours is whether bids defend intraday structure once initial volume cools — tracking continuation or a retest?"
+                if not macro_tail
+                else f"With {vol_str} traded on {tag} around {px}{flow_suffix}.{macro_tail} "
                 f"the test into US hours is whether bids defend intraday structure once initial volume cools — tracking continuation or a retest?"
             )
         else:
