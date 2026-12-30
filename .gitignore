@@ -10,6 +10,7 @@ logs/*.log
 logs/latest_market_data.json
 logs/daily_copilot_*.md
 logs/anomaly_dry_run.*
+logs/scheduled_dry_run_*.md
 
 # Python cache
 __pycache__/
