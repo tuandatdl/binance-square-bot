@@ -24,6 +24,8 @@ SCRIPTS_DIR = os.path.join(REPO_ROOT, "scripts")
 if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
+import anomaly_radar as ar  # noqa: E402
+import daily_copilot as dc  # noqa: E402
 import scheduled_post as sched  # noqa: E402
 import square_publish as sqpub  # noqa: E402
 
@@ -423,12 +425,16 @@ class TestScheduledPost(unittest.TestCase):
                         [],
                         f"[{dataset_name}] {slot}/{tid} failed audit: {issues}\n{text}",
                     )
-                    self.assertGreaterEqual(len(text), 450, f"{slot}/{tid} too short: {len(text)}")
-                    self.assertLessEqual(len(text), 900, f"{slot}/{tid} too long: {len(text)}")
+                    self.assertGreaterEqual(len(text), 350, f"{slot}/{tid} too short: {len(text)}")
+                    self.assertLessEqual(len(text), 600, f"{slot}/{tid} too long: {len(text)}")
 
                     lower = text.lower()
                     for comp in ("deribit", "polymarket", "hyperliquid", "bybit", "okx"):
                         self.assertNotIn(comp, lower, f"Competitor '{comp}' leaked in {slot}/{tid}")
+
+                    # AI Fact-Check safety: zero unverifiable micro-metrics in Square captions
+                    for micro in ("taker buy", "hourly pace", "hourly volume", "stablecoin supply", "4h oi", "4h perp oi", "1h oi", "oi shifted"):
+                        self.assertNotIn(micro, lower, f"Micro-metric '{micro}' leaked in {slot}/{tid}:\n{text}")
 
                     # Verify positive funding never falsely says "without matching spot weakness"
                     if dataset_name == "positive_funding" and slot == "futures_pulse":
@@ -547,6 +553,184 @@ class TestScheduledPost(unittest.TestCase):
                 os.environ.pop("BINANCE_SQUARE_OPENAPI_KEY", None)
             else:
                 os.environ["BINANCE_SQUARE_OPENAPI_KEY"] = old_key
+
+    def test_7_anomaly_radar_captions_strip_unverifiable_micro_metrics(self):
+        scan = {
+            "timestamp_utc": "2026-12-30T00:30:00Z",
+            "btc": {
+                "symbol": "BTCUSDT",
+                "price": 48_100.0,
+                "change_24h_pct": -1.2,
+                "quote_vol_24h": 900_000_000.0,
+                "funding_8h_eq_pct": 0.01,
+                "open_interest_usd": 2_600_000_000.0,
+            },
+            "macro_onchain": {
+                "fear_greed": {"value": 15, "classification": "Extreme Fear"},
+                "stablecoins": {"stablecoin_7d_change_usd": -133_500_000.0},
+            },
+        }
+        lead = {
+            "base": "BANANA",
+            "price": 3.40,
+            "change_24h_pct": 34.5,
+            "change_1h_pct": 8.2,
+            "vol_spike_ratio": 2.3,
+            "quote_vol_24h": 25_000_000.0,
+            "funding_1h_pct": -0.05,
+            "funding_8h_eq_pct": -0.40,
+            "open_interest_usd": 3_500_000.0,
+            "orderflow": {
+                "taker_buy_pct_24h": 54.0,
+                "vol_spike_ratio": 2.3,
+                "change_1h_pct": 8.2,
+                "oi_delta_4h_pct": 18.5,
+                "is_7d_high_breakout": True,
+                "regime": "SPOT_LED_BREAKOUT",
+            },
+        }
+        peer = {
+            "base": "EDEN",
+            "price": 0.0512,
+            "change_1h_pct": 2.1,
+            "quote_vol_24h": 11_000_000.0,
+            "funding_8h_eq_pct": -0.10,
+            "open_interest_usd": 1_200_000.0,
+        }
+        for mode in ("spot_1h", "perp_funding"):
+            for tids in ar.REGIME_TEMPLATE_IDS.values():
+                for tid in tids:
+                    post = ar.build_discover_post(lead, peer, scan, mode, tid).lower()
+                    for micro in ("taker buy", "hourly pace", "hourly volume", "over 4h", "stablecoin supply"):
+                        self.assertNotIn(
+                            micro,
+                            post,
+                            f"Anomaly template {mode}/{tid} leaked micro-metric {micro!r}:\n{post}",
+                        )
+
+    def test_8_daily_copilot_mobile_links_and_search_fallback(self):
+        # 8a. Regex extraction & deduplication across Bing RSS + URL-encoded DuckDuckGo HTML
+        bing_rss_xml = (
+            "<rss><channel>"
+            "<item><link>https://www.binance.com/en/square/post/404116872114989</link></item>"
+            "<item><link>https://www.binance.com/en/square/post/404116872114989</link></item>"
+            "</channel></rss>"
+        )
+        ddg_html = (
+            '<a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.binance.com%2Fen-US%2Fsquare%2Fpost%2F404999111222333">'
+            'Post</a>'
+            '<a href="https://www.binance.com/square/post/12345">too-short-id</a>'
+        )
+
+        class _FakeResp:
+            def __init__(self, body: str, status: int = 200):
+                self._body = body.encode("utf-8")
+                self.status = status
+
+            def read(self) -> bytes:
+                return self._body
+
+            def getcode(self) -> int:
+                return self.status
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        calls = []
+
+        def fake_urlopen(req, timeout=6):
+            calls.append((req.full_url, timeout))
+            if "bing.com" in req.full_url:
+                return _FakeResp(bing_rss_xml)
+            return _FakeResp(ddg_html)
+
+        results = dc.fetch_square_post_ids_via_search("BANANA", limit=2, urlopen_fn=fake_urlopen)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(results[0]["id"], "404116872114989")
+        self.assertEqual(results[0]["url"], "https://app.binance.com/uni-qr/cpos/404116872114989")
+        self.assertEqual(results[1]["id"], "404999111222333")
+        self.assertEqual(results[1]["url"], "https://app.binance.com/uni-qr/cpos/404999111222333")
+        self.assertTrue(all(t <= 6 for _, t in calls))
+
+        # 8b. Silent error handling when both Bing and DuckDuckGo fail
+        def failing_urlopen(req, timeout=6):
+            raise TimeoutError("simulated timeout")
+
+        self.assertEqual(
+            dc.fetch_square_post_ids_via_search("BANANA", limit=2, urlopen_fn=failing_urlopen),
+            [],
+        )
+
+        # 8c. Telegram HTML output has ZERO app.binance.com/en/trade/ links, includes
+        # native uni-qr/cpos links, browser hashtag fallback, and 1-tap copy <code>$SYM</code>
+        brief = {
+            "timestamp_utc": "2026-12-30 02:30 UTC",
+            "timestamp_vn": "2026-12-30 09:30 VN",
+            "day_ordinal": 739980,
+            "btc": {
+                "base": "BTC",
+                "price": 48_100.0,
+                "change_24h_pct": -2.1,
+                "quote_vol_24h": 908_000_000.0,
+                "open_interest_usd": 2_678_000_000.0,
+                "orderflow": {"taker_buy_pct_24h": 48.0, "vol_spike_ratio": 0.7, "regime": "ACTIVE_ROTATION"},
+            },
+            "top3": [
+                {
+                    "base": "BANANA",
+                    "symbol": "BANANAUSDT",
+                    "has_spot": True,
+                    "price": 3.40,
+                    "change_24h_pct": 34.5,
+                    "quote_vol_24h": 13_000_000.0,
+                    "high_24h": 3.80,
+                    "low_24h": 2.50,
+                    "funding_8h_eq_pct": None,
+                    "open_interest_usd": None,
+                    "orderflow": {"taker_buy_pct_24h": 50.0, "vol_spike_ratio": 0.8, "regime": "ACTIVE_ROTATION"},
+                }
+            ],
+            "spotlight": {
+                "base": "BANANA",
+                "symbol": "BANANAUSDT",
+                "has_spot": True,
+                "price": 3.40,
+                "change_24h_pct": 34.5,
+                "quote_vol_24h": 13_000_000.0,
+                "high_24h": 3.80,
+                "low_24h": 2.50,
+                "funding_8h_eq_pct": None,
+                "open_interest_usd": None,
+                "orderflow": {"taker_buy_pct_24h": 50.0, "vol_spike_ratio": 0.8, "regime": "ACTIVE_ROTATION"},
+            },
+            "macro_onchain": {
+                "fear_greed": {"value": 12, "classification": "Extreme Fear", "delta_1d": -1},
+                "stablecoins": None,
+                "dex_volume": None,
+                "deribit_options": None,
+                "polymarket_odds": [],
+            },
+            "opportunities": [],
+        }
+
+        orig_fetch = dc.fetch_square_posts_for_symbol
+        dc.fetch_square_posts_for_symbol = lambda sym, limit=2: [
+            {"id": "404116872114989", "url": "https://app.binance.com/uni-qr/cpos/404116872114989", "snippet": "test"}
+        ]
+        try:
+            html_out = dc.assemble_copilot_message(brief)
+        finally:
+            dc.fetch_square_posts_for_symbol = orig_fetch
+
+        self.assertNotIn("app.binance.com/en/trade/", html_out)
+        self.assertIn("https://app.binance.com/uni-qr/cpos/404116872114989", html_out)
+        self.assertIn("https://www.binance.com/en/square/hashtag/BANANA", html_out)
+        self.assertIn("<code>$BANANA</code>", html_out)
+        for chunk in dc.split_telegram_chunks(html_out):
+            dc.validate_telegram_html(chunk, max_chars=4000)
 
 
 if __name__ == "__main__":

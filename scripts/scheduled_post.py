@@ -66,8 +66,8 @@ SLOT_CONFIG: dict[str, dict[str, Any]] = {
     },
 }
 
-MIN_POST_CHARS = 450
-MAX_POST_CHARS = 900
+MIN_POST_CHARS = 350
+MAX_POST_CHARS = 600
 LEAD_COOLDOWN_HOURS = 24
 DUPLICATE_SET_WINDOW_HOURS = 12
 TEMPLATE_COOLDOWN_HOURS = 48
@@ -171,18 +171,23 @@ VOLUME_SURGE_PHRASES = (
     "breakout volume",
 )
 
-V32_INDICATOR_MARKERS = (
+# Micro / derived metrics kept on PNG charts ONLY — excluded from Square text captions
+# to avoid AI Fact-Check unverifiable-metric warnings.
+FORBIDDEN_FACTCHECK_PHRASES = (
     "taker buy",
     "hourly pace",
     "hourly volume",
+    "stablecoin supply",
+    "stablecoins 7d",
     "4h oi",
     "4h perp oi",
-    "fear & greed",
-    "stablecoin",
-    "max pain",
-    "dvol",
-    "put/call",
+    "1h oi",
+    "1h perp oi",
+    "oi delta",
+    "oi shifted",
 )
+HOURLY_PACE_RE = re.compile(r"\b\d+(?:\.\d+)?x\s+hourly\b", re.IGNORECASE)
+OI_DELTA_RE = re.compile(r"\b[+-]?\d+(?:\.\d+)?%\s*(?:1h|4h)\s*(?:perp\s+)?oi\b", re.IGNORECASE)
 
 
 def utc_now() -> datetime.datetime:
@@ -781,38 +786,11 @@ def _can_use_volume_expansion(asset: dict[str, Any]) -> bool:
     )
 
 
-def _format_flow_clause(asset: dict[str, Any], prefer_oi: bool = False) -> str:
-    """Return a strictly neutral, factual orderflow clause for an asset."""
-    of = asset.get("orderflow") or {}
-    tb24 = of.get("taker_buy_pct_24h")
-    vspike = of.get("vol_spike_ratio")
-    oi_d4 = of.get("oi_delta_4h_pct")
-
-    parts: list[str] = []
-    if prefer_oi and oi_d4 is not None:
-        parts.append(f"4h perp OI {format_pct(float(oi_d4), 1)}")
-    if tb24 is not None:
-        parts.append(f"{float(tb24):.0f}% taker buy")
-    if vspike is not None:
-        v = float(vspike)
-        if v >= 1.2 and (asset.get("change_24h_pct") or 0) > 0:
-            parts.append(f"{v:.1f}x hourly volume")
-        else:
-            parts.append(f"{v:.1f}x hourly pace")
-    if not prefer_oi and oi_d4 is not None and len(parts) < 2:
-        parts.append(f"4h OI {format_pct(float(oi_d4), 1)}")
-    return ", ".join(parts[:2])
-
-
 def _extract_macro_snippets(macro: dict[str, Any] | None) -> dict[str, str]:
-    """Build strictly neutral v3.2 macro/on-chain/options phrases (ZERO competitor names)."""
+    """Extract only publicly verifiable macro sentiment (Fear & Greed Index)."""
     out = {
         "fg": "",
         "fg_short": "",
-        "sc": "",
-        "options": "",
-        "options_short": "",
-        "any_macro": "",
     }
     if not isinstance(macro, dict):
         return out
@@ -828,34 +806,6 @@ def _extract_macro_snippets(macro: dict[str, Any] | None) -> dict[str, str]:
             out["fg"] = f"Fear & Greed sits at {val}"
             out["fg_short"] = f"Fear & Greed at {val}"
 
-    sc = macro.get("stablecoins") or {}
-    if isinstance(sc, dict) and sc.get("stablecoin_7d_change_usd") is not None:
-        delta_str = format_compact_usd(sc["stablecoin_7d_change_usd"], signed=True)
-        out["sc"] = f"7d stablecoin supply shifted {delta_str}"
-
-    opt = macro.get("deribit_options") or {}
-    if isinstance(opt, dict):
-        mp = opt.get("btc_max_pain_usd")
-        mp_exp = str(opt.get("btc_max_pain_expiry") or "").strip()
-        dvol = opt.get("btc_dvol")
-        pcr = opt.get("btc_put_call_oi_ratio")
-        opt_parts: list[str] = []
-        if mp is not None:
-            exp_note = f" ({mp_exp})" if mp_exp else ""
-            opt_parts.append(f"options max pain at {format_max_pain_price(mp)}{exp_note}")
-        if dvol is not None:
-            opt_parts.append(f"BTC DVOL at {float(dvol):.1f}")
-        if pcr is not None and len(opt_parts) < 2:
-            opt_parts.append(f"put/call OI at {float(pcr):.2f}")
-        if opt_parts:
-            out["options"] = " and ".join(opt_parts[:2])
-            out["options_short"] = opt_parts[0]
-
-    for key in ("fg", "options", "sc"):
-        if out[key]:
-            out["any_macro"] = out[key]
-            break
-
     return out
 
 
@@ -864,29 +814,24 @@ def _alt_spot_metric(alt: dict[str, Any]) -> str:
     px = format_price(alt.get("price"))
     vol = alt.get("quote_vol_24h")
     oi = alt.get("open_interest_usd")
-    flow = _format_flow_clause(alt, prefer_oi=False)
-    flow_note = f" ({flow})" if flow else ""
     if vol is not None:
-        return f"{tag} printed {format_compact_usd(vol)} near {px}{flow_note}"
+        return f"{tag} logged {format_compact_usd(vol)} near {px}"
     if oi is not None:
-        return f"{tag} holds {format_compact_usd(oi)} perp OI near {px}{flow_note}"
-    return f"{tag} trades near {px}{flow_note}"
+        return f"{tag} holds {format_compact_usd(oi)} perp OI near {px}"
+    return f"{tag} trades near {px}"
 
 
 def _alt_perp_metric(alt: dict[str, Any]) -> str:
     tag = f"${alt['base']}"
     f8 = alt.get("funding_8h_eq_pct")
-    f1 = alt.get("funding_1h_pct")
     oi = alt.get("open_interest_usd")
     px = format_price(alt.get("price"))
-    flow = _format_flow_clause(alt, prefer_oi=True)
-    flow_note = f" ({flow})" if flow else ""
-    if f1 is not None and oi is not None:
-        return f"{tag} prints {format_funding_1h(f1)} on {format_compact_usd(oi)} OI{flow_note}"
     if f8 is not None and oi is not None:
-        return f"{tag} sits at {format_funding_8h(f8)} on {format_compact_usd(oi)} OI{flow_note}"
+        return f"{tag} sits at {format_funding_8h(f8)} on {format_compact_usd(oi)} OI"
+    if oi is not None:
+        return f"{tag} holds {format_compact_usd(oi)} perp OI near {px}"
     vol = alt.get("quote_vol_24h")
-    return f"{tag} trades near {px} on {format_compact_usd(vol)} spot volume{flow_note}"
+    return f"{tag} trades near {px} on {format_compact_usd(vol)} spot vol"
 
 
 def build_scheduled_post(
@@ -897,7 +842,7 @@ def build_scheduled_post(
     market_data: dict[str, Any],
     template_id: str,
 ) -> str:
-    """Build a 450-900 char Discover post from the 18-template bank (6 per slot)."""
+    """Build a crisp 350-600 char Discover post using only publicly verifiable metrics."""
     m_tag = f"${major['base']}"
     a1_tag = f"${alt1['base']}"
     a2_tag = f"${alt2['base']}"
@@ -912,8 +857,6 @@ def build_scheduled_post(
         if major.get("funding_8h_eq_pct") is not None
         else "near flat"
     )
-    m_flow = _format_flow_clause(major, prefer_oi=(slot == "futures_pulse"))
-    m_flow_note = f" ({m_flow})" if m_flow else ""
 
     a1_px = format_price(alt1.get("price"))
     a1_pct = alt1.get("change_24h_pct")
@@ -923,33 +866,32 @@ def build_scheduled_post(
 
     macro = _extract_macro_snippets(market_data.get("macro_onchain"))
     fg_clause = f" while {macro['fg']}" if macro["fg"] else ""
-    sc_clause = f", and {macro['sc']}" if macro["sc"] else ""
-    opt_clause = f" beside {macro['options']}" if macro["options"] else ""
-    opt_short_clause = f" near {macro['options_short']}" if macro["options_short"] else ""
+    fg_short_clause = f" with {macro['fg_short']}" if macro["fg_short"] else ""
+    fg_and_clause = f" and {macro['fg_short']}" if macro["fg_short"] else ""
 
     dispersion = _describe_pair_dispersion(a1_pct, a2_pct)
     m_tone = _describe_major_tone(m_pct)
 
-    # Direction-safe flow explanation for spot slots (never claims volume surge unless verified)
+    # Qualitative momentum / rotation read gated against internal vol_spike & 24h direction
     if _can_use_volume_expansion(alt1):
         spot_mech_base = (
-            "Active taker buying backed by elevated hourly volume points to genuine spot demand "
-            "stepping into liquid mid-caps rather than thin-book leverage noise."
+            "Elevated spot turnover alongside calm majors points to selective capital rotation "
+            "into liquid mid-caps rather than thin-book leverage."
         )
     elif a1_pct is not None and a2_pct is not None and ((a1_pct < 0) != (a2_pct < 0)):
         spot_mech_base = (
-            "Diverging eight-figure moves alongside balanced taker share point to selective "
-            "capital rotation across mid-caps rather than a single broad directional sweep."
+            "Diverging eight-figure moves point to selective capital rotation across mid-caps "
+            "rather than a broad directional sweep."
         )
     elif a1_pct is not None and a1_pct < 0:
         spot_mech_base = (
-            "Heavy two-way spot turnover during a pullback tests whether resting bids absorb "
-            "supply around key levels while majors stay measured."
+            "Active two-way spot turnover during a pullback tests whether bids absorb supply "
+            "around key levels while majors stay measured."
         )
     else:
         spot_mech_base = (
-            "Steady multi-million spot turnover with balanced taker flow reflects selective "
-            "rotation into liquid mid-caps rather than crowded leverage chasing."
+            "Steady multi-million spot turnover reflects selective capital rotation into liquid "
+            "mid-caps rather than crowded leverage chasing."
         )
 
     # Direction-safe funding context for futures_pulse
@@ -967,7 +909,7 @@ def build_scheduled_post(
         funding_adj = "positive"
         carry_side = "upside"
         unwind_verb = "long-leverage flush"
-        stay_side = "longs absorb the carry"
+        stay_side = "longs absorb carry"
         spot_validation_need = "without fresh spot demand"
     else:
         crowd_side = "perp traders"
@@ -995,117 +937,117 @@ def build_scheduled_post(
         templates: dict[str, tuple[str, str, str, str]] = {
             "dc_1": (
                 f"{m_tag} {m_move_0} at the daily close while {a1_tag} {a1_move_0} and {a2_tag} {a2_move_1} in {dispersion}.",
-                f"{m_name} closed near {m_px} on {m_vol} in Binance Spot turnover{m_flow_note}{fg_clause}. Below the majors, {a1_spot_s}, while {a2_spot_s}.",
+                f"{m_name} closed near {m_px} on {m_vol} Binance Spot volume{fg_clause}. Below majors, {a1_spot_s}, while {a2_spot_s}.",
                 spot_mech_base,
-                f"Does active rotation stick in {a1_tag} and {a2_tag}, or fade back if {m_tag} loses {m_px}? NFA.",
+                f"Does rotation stick in {a1_tag} and {a2_tag}, or fade if {m_tag} loses {m_px}? NFA.",
             ),
             "dc_2": (
                 f"At the daily close, {a1_tag} {a1_move_1} and {a2_tag} {a2_move_0} while {m_tag} {m_move_1} near {m_px}.",
-                f"{m_name} logged {m_vol} in Binance Spot volume with {m_f8} funding across {m_oi} perp OI{fg_clause}. In mid-caps, {a1_spot_s} and {a2_spot_s}.",
-                f"Calm major funding paired with eight-figure altcoin turnover shows traders rotating into active books instead of chasing market-wide leverage{sc_clause}.",
-                f"Are {a1_tag} and {a2_tag} setting the next session tone, or just noise around {m_tag} at {m_px}? NFA.",
+                f"{m_name} logged {m_vol} in Binance Spot turnover with {m_f8} funding across {m_oi} perp OI{fg_and_clause}. In mid-caps, {a1_spot_s} and {a2_spot_s}.",
+                "Calm major funding paired with active altcoin turnover shows selective capital rotation instead of broad leverage chasing.",
+                f"Are {a1_tag} and {a2_tag} setting the next session tone, or just noise around {m_tag}? NFA.",
             ),
             "dc_3": (
                 f"{a1_tag} {a1_move_2} into the daily close as {m_tag} {m_move_0} ({m_px}) and {a2_tag} {a2_move_1}.",
-                f"Binance Spot volume on {m_name} reached {m_vol}{m_flow_note}{opt_short_clause}. On the altcoin board, {a1_spot_s}, whereas {a2_spot_s}.",
+                f"Binance Spot volume on {m_name} reached {m_vol} across {m_oi} perp OI{fg_short_clause}. On the altcoin board, {a1_spot_s}; {a2_spot_s}.",
                 spot_mech_base,
-                f"Which carries into Asia hours: follow-through in {a1_tag} and {a2_tag}, or mean reversion back to {m_tag}? NFA.",
+                f"Which carries into Asia hours: follow-through in {a1_tag} and {a2_tag}, or mean reversion to {m_tag}? NFA.",
             ),
             "dc_4": (
                 f"Two-way flow split the close as {m_tag} {m_move_1} at {m_px}, while {a1_tag} {a1_move_0} and {a2_tag} {a2_move_0}.",
-                f"{m_name} held {m_vol} in Binance Spot turnover across {m_oi} perp OI{fg_clause}. Mid-cap liquidity stayed active as {a1_spot_s} and {a2_spot_s}.",
-                "High spot turnover against restrained major price action suggests selective positioning around single-name catalysts rather than broad risk-on flow.",
-                f"Watching {a1_tag} and {a2_tag} for continuation from {a1_px}, or waiting for {m_tag} to break range first? NFA.",
+                f"{m_name} held {m_vol} in Binance Spot volume and {m_oi} perp OI{fg_clause}. Mid-cap liquidity stayed active as {a1_spot_s} and {a2_spot_s}.",
+                "Active spot turnover against restrained major price action points to selective positioning around single-name catalysts.",
+                f"Watching {a1_tag} and {a2_tag} for continuation near {a1_px}, or waiting on {m_tag} first? NFA.",
             ),
             "dc_5": (
-                f"{m_tag} closed {m_tone} ({m_pct_str}) near {m_px}, leaving {a1_tag} ({format_pct(a1_pct, 1)}) and {a2_tag} ({format_pct(a2_pct, 1)}) driving spot turnover.",
-                f"Across Binance Spot, {m_name} posted {m_vol}{m_flow_note}{sc_clause}. Among active altcoins, {a1_spot_s}, while {a2_spot_s}.",
+                f"{m_tag} closed {m_tone} ({m_pct_str}) near {m_px}, leaving {a1_tag} ({format_pct(a1_pct, 1)}) and {a2_tag} ({format_pct(a2_pct, 1)}) leading spot flow.",
+                f"Across Binance Spot, {m_name} posted {m_vol} with {m_f8} funding{fg_and_clause}. In active alts, {a1_spot_s}, while {a2_spot_s}.",
                 spot_mech_base,
-                f"Real liquidity rotation into {a1_tag} and {a2_tag}, or temporary dispersion while {m_tag} digests {m_px}? NFA.",
+                f"Real liquidity rotation into {a1_tag} and {a2_tag}, or brief dispersion while {m_tag} digests {m_px}? NFA.",
             ),
             "dc_6": (
                 f"{a1_tag} {a1_move_0} and {a2_tag} {a2_move_1} as spot liquidity diverged at the daily close beside {m_tag} at {m_px}.",
-                f"{m_name} traded {m_pct_str} on {m_vol} Binance Spot volume{opt_short_clause}{fg_clause}. Meanwhile, {a1_spot_s} and {a2_spot_s}.",
-                "When altcoins command multi-million spot turnover while majors keep a measured pace, orderflow balance quickly separates durable bids from one-bar swings.",
-                f"Do {a1_tag} and {a2_tag} hold attention after the close, or cool off alongside {m_tag}? NFA.",
+                f"{m_name} traded {m_pct_str} on {m_vol} Binance Spot volume{fg_clause}. Meanwhile, {a1_spot_s} and {a2_spot_s}.",
+                "When altcoins draw eight-figure spot turnover while majors keep a measured range, spot depth quickly separates durable bids from brief swings.",
+                f"Do {a1_tag} and {a2_tag} hold attention after the close, or cool off with {m_tag}? NFA.",
             ),
         }
     elif slot == "futures_pulse":
         templates = {
             "fp_1": (
                 f"{a1_tag} {crowd_side} are paying {a1_f8_str} in market perp funding while {m_tag} stays measured near {m_px}.",
-                f"{m_name} carries {m_f8} across {m_oi} perp OI ({m_pct_str} on Binance Spot){opt_short_clause}. Down the curve, {a1_perp_s}, and {a2_perp_s}.",
-                f"Skewed {funding_adj} carry in smaller contracts while majors stay balanced shows {carry_side} leverage clustering in thinner order books, raising two-way basis risk.",
+                f"{m_name} carries {m_f8} across {m_oi} perp OI ({m_pct_str} on Binance Spot){fg_short_clause}. Down the curve, {a1_perp_s}, and {a2_perp_s}.",
+                f"Skewed {funding_adj} carry in smaller contracts while majors stay balanced signals crowded {carry_side} positioning and two-way basis risk.",
                 f"Crowded {unwind_verb} ahead for {a1_tag} and {a2_tag}, or do {stay_side} if {m_tag} drifts? NFA.",
             ),
             "fp_2": (
-                f"Derivatives skew just widened on {a1_tag} ({a1_f8_str}) even as {m_tag} anchors near {m_px} ({m_pct_str}).",
-                f"{m_name} prints {m_f8} on {m_oi} perp OI{m_flow_note}{fg_clause}. Further out, {a1_perp_s}, while {a2_perp_s}.",
-                f"Paying elevated {funding_adj} market perp funding {spot_validation_need} leaves crowded {crowd_side} exposed to sharp repricing around funding intervals.",
-                f"Will {a1_tag} and {a2_tag} reset funding via a {unwind_verb}, or justify the skew alongside {m_tag}? NFA.",
+                f"Derivatives skew widened on {a1_tag} ({a1_f8_str}) even as {m_tag} anchors near {m_px} ({m_pct_str}).",
+                f"{m_name} prints {m_f8} on {m_oi} perp OI{fg_clause}. Further out, {a1_perp_s}, while {a2_perp_s}.",
+                f"Elevated {funding_adj} market perp funding {spot_validation_need} leaves crowded {crowd_side} exposed to sharp repricing around funding intervals.",
+                f"Will {a1_tag} and {a2_tag} reset funding via a {unwind_verb}, or hold the skew with {m_tag}? NFA.",
             ),
             "fp_3": (
                 f"{m_tag} perp funding sits calm at {m_f8}, yet {a1_tag} stretched to {a1_f8_str} alongside {a2_tag}.",
-                f"{m_name} holds {m_oi} perp OI near {m_px} ({m_vol} Binance Spot vol){opt_clause}. In altcoin perps, {a1_perp_s} while {a2_perp_s}.",
-                f"Concentrated {funding_adj} carry in mid-caps relative to flat benchmark rates highlights asymmetric positioning where modest spot flow can move basis fast.",
-                f"Fading crowded {crowd_side} on {a1_tag} and {a2_tag}, or respecting the trend while {m_tag} holds {m_px}? NFA.",
+                f"{m_name} holds {m_oi} perp OI near {m_px} ({m_vol} Binance Spot vol){fg_short_clause}. In altcoin perps, {a1_perp_s} while {a2_perp_s}.",
+                f"Concentrated {funding_adj} carry relative to flat majors highlights crowded {crowd_side} where modest spot flow can move basis fast.",
+                f"Fading crowded {crowd_side} on {a1_tag} and {a2_tag}, or respecting momentum while {m_tag} holds {m_px}? NFA.",
             ),
             "fp_4": (
                 f"Perp positioning is leaning hard on {a1_tag} ({a1_f8_str}) as {m_tag} trades {m_pct_str} near {m_px}.",
-                f"{m_name} logs {m_oi} in perp OI with {m_f8} carry{fg_clause}. On the funding board, {a1_perp_s}, and {a2_perp_s}.",
-                f"When {funding_adj} market perp funding widens sharply on thinner open interest, carry costs force crowded {crowd_side} to rely on timely spot follow-through.",
-                f"Does spot flow validate {a1_tag} and {a2_tag} positioning, or force a quick reset near {m_tag} levels? NFA.",
+                f"{m_name} logs {m_oi} perp OI with {m_f8} carry{fg_clause}. On the funding board, {a1_perp_s}, and {a2_perp_s}.",
+                f"When {funding_adj} market perp funding widens on thinner open interest, carry costs force crowded {crowd_side} to rely on spot follow-through.",
+                f"Does spot flow validate {a1_tag} and {a2_tag}, or force a quick reset near {m_tag} levels? NFA.",
             ),
             "fp_5": (
                 f"{a1_tag} opened a wide carry gap at {a1_f8_str} market perp funding while {m_tag} holds {m_f8} at {m_px}.",
-                f"{m_name} carries {m_oi} perp OI{m_flow_note}{opt_short_clause}. Meanwhile, {a1_perp_s} and {a2_perp_s}.",
-                f"Elevated {funding_adj} rates paired with active perp OI deltas point to crowded {carry_side} bets rather than calm spot-led price discovery.",
-                f"Expecting a {unwind_verb} on {a1_tag} and {a2_tag}, or do {stay_side} into the next session with {m_tag}? NFA.",
+                f"{m_name} carries {m_oi} perp OI ({m_vol} Binance Spot vol){fg_short_clause}. Meanwhile, {a1_perp_s} and {a2_perp_s}.",
+                f"Steep {funding_adj} rates against steady major open interest point to crowded {carry_side} bets rather than calm spot-led price discovery.",
+                f"Expecting a {unwind_verb} on {a1_tag} and {a2_tag}, or do {stay_side} alongside {m_tag}? NFA.",
             ),
             "fp_6": (
                 f"{a1_tag} funding hit {a1_f8_str} while {a2_tag} also drew active perp flow against {m_tag} near {m_px}.",
-                f"{m_name} stays balanced at {m_f8} on {m_oi} perp OI ({m_vol} Binance Spot vol){sc_clause}. Below majors, {a1_perp_s}; {a2_perp_s}.",
-                f"Persistent {funding_adj} market perp funding against neutral major rates often compresses quickly once spot bids or offers lean into the crowded side.",
-                f"Are {a1_tag} and {a2_tag} ripe for a funding mean-reversion, or staying skewed while {m_tag} chops? NFA.",
+                f"{m_name} stays balanced at {m_f8} on {m_oi} perp OI ({m_vol} Binance Spot vol){fg_short_clause}. Below majors, {a1_perp_s}; {a2_perp_s}.",
+                f"Persistent {funding_adj} market perp funding against neutral major rates often compresses once spot bids or offers lean into the crowded side.",
+                f"Are {a1_tag} and {a2_tag} due for funding mean-reversion, or staying skewed while {m_tag} chops? NFA.",
             ),
         }
     else:  # us_watchlist
         templates = {
             "us_1": (
                 f"Ahead of the US open, {a1_tag} ({a1_vol}) and {a2_tag} ({a2_vol}) lead altcoin liquidity while {m_tag} trades {m_pct_str} near {m_px}.",
-                f"{m_name} holds {m_vol} in Binance Spot turnover and {m_oi} perp OI{m_flow_note}{opt_clause}. On the watchlist, {a1_spot_s} and {a2_spot_s}.",
-                f"Concentrated altcoin liquidity ahead of US trading hours{fg_clause} points to traders positioning in deeper books rather than chasing illiquid spikes.",
+                f"{m_name} holds {m_vol} in Binance Spot volume and {m_oi} perp OI{fg_clause}. On the watchlist, {a1_spot_s} and {a2_spot_s}.",
+                "Concentrated altcoin liquidity ahead of US hours points to selective capital rotation into deeper books rather than illiquid spikes.",
                 f"Do {a1_tag} and {a2_tag} hold volume into US hours, or fade if {m_tag} slips below {m_px}? NFA.",
             ),
             "us_2": (
-                f"{m_tag} enters US liquidity near {m_px} ({m_pct_str}), while {a1_tag} {a1_move_0} and {a2_tag} {a2_move_1} on top spot turnover.",
-                f"{m_name} carries {m_vol} Binance Spot volume across {m_oi} perp OI{opt_short_clause}{fg_clause}. Leading mid-caps show {a1_spot_s}, while {a2_spot_s}.",
+                f"{m_tag} enters US liquidity near {m_px} ({m_pct_str}), while {a1_tag} {a1_move_0} and {a2_tag} {a2_move_1} on top spot volume.",
+                f"{m_name} carries {m_vol} Binance Spot turnover across {m_oi} perp OI{fg_short_clause}. Leading mid-caps show {a1_spot_s}; {a2_spot_s}.",
                 spot_mech_base,
                 f"Will US session flow extend moves in {a1_tag} and {a2_tag}, or rotate back into {m_tag}? NFA.",
             ),
             "us_3": (
-                f"Into the US session, {a1_tag} ({format_pct(a1_pct, 1)}) and {a2_tag} ({format_pct(a2_pct, 1)}) command the deepest altcoin books beside {m_tag}.",
-                f"{m_name} sits near {m_px} on {m_vol} Binance Spot volume with {m_f8} funding{opt_clause}. In high-liquidity alts, {a1_spot_s}; {a2_spot_s}.",
-                f"Pairing heavy spot depth with calm major funding{sc_clause} highlights deliberate pre-US rotation into liquid tickers rather than overextended leverage.",
-                f"Tracking {a1_tag} and {a2_tag} for US open follow-through, or waiting on {m_tag} direction first? NFA.",
+                f"Into the US session, {a1_tag} ({format_pct(a1_pct, 1)}) and {a2_tag} ({format_pct(a2_pct, 1)}) hold the deepest altcoin books beside {m_tag}.",
+                f"{m_name} sits near {m_px} on {m_vol} Binance Spot volume with {m_f8} funding{fg_and_clause}. In liquid alts, {a1_spot_s}; {a2_spot_s}.",
+                "Pairing deep spot turnover with calm major funding highlights deliberate pre-US rotation into liquid tickers over crowded leverage.",
+                f"Tracking {a1_tag} and {a2_tag} for US open follow-through, or waiting on {m_tag} direction? NFA.",
             ),
             "us_4": (
                 f"Pre-US liquidity is clustering in {a1_tag} ({a1_vol}) and {a2_tag} ({a2_vol}) as {m_tag} holds {m_px}.",
-                f"{m_name} printed {m_vol} in Binance Spot volume and {m_oi} perp OI{m_flow_note}{fg_clause}. Watchlist leaders: {a1_spot_s}, while {a2_spot_s}.",
-                f"Deep eight-figure order books{opt_short_clause} give US desks cleaner execution, testing whether earlier session moves attract fresh two-way demand.",
+                f"{m_name} printed {m_vol} in Binance Spot turnover and {m_oi} perp OI{fg_clause}. Watchlist leaders: {a1_spot_s}, while {a2_spot_s}.",
+                "Deep eight-figure order books give US desks cleaner execution, testing whether earlier session moves attract fresh two-way demand.",
                 f"Do US desks build on {a1_tag} and {a2_tag} liquidity, or fade them relative to {m_tag}? NFA.",
             ),
             "us_5": (
                 f"{a1_tag} ({a1_vol} vol) and {a2_tag} ({a2_vol} vol) top the pre-US board while {m_tag} {m_move_0} at {m_px}.",
-                f"{m_name} anchors at {m_vol} Binance Spot turnover with {m_f8} perp carry{opt_clause}. Below majors, {a1_spot_s} and {a2_spot_s}.",
-                f"Active mid-cap turnover alongside measured major orderflow{fg_clause} signals selective rotation ahead of peak Wall Street liquidity.",
-                f"Which leads the US session: high-volume alts like {a1_tag} and {a2_tag}, or a {m_tag} range break? NFA.",
+                f"{m_name} anchors at {m_vol} Binance Spot volume with {m_f8} perp funding{fg_and_clause}. Below majors, {a1_spot_s} and {a2_spot_s}.",
+                "Active mid-cap turnover alongside measured major flows signals selective capital rotation ahead of peak Wall Street liquidity.",
+                f"Which leads the US session: liquid alts like {a1_tag} and {a2_tag}, or a {m_tag} range break? NFA.",
             ),
             "us_6": (
                 f"{m_tag} sits near {m_px} before the US bell, while {a1_tag} {a1_move_1} and {a2_tag} {a2_move_0} draw top spot depth.",
-                f"{m_name} logged {m_vol} on Binance Spot and {m_oi} perp OI{opt_short_clause}{sc_clause}. Top altcoin depth sits in {a1_spot_s}; {a2_spot_s}.",
-                "High pre-US turnover in a narrow set of liquid altcoins typically sets up sharp continuation or quick mean reversion once North American desks open.",
-                f"Sticking with {a1_tag} and {a2_tag} into the US open, or keeping focus strictly on {m_tag}? NFA.",
+                f"{m_name} logged {m_vol} on Binance Spot and {m_oi} perp OI{fg_clause}. Top altcoin liquidity sits in {a1_spot_s}; {a2_spot_s}.",
+                "High pre-US turnover in a narrow set of liquid altcoins often sets up sharp continuation or quick mean reversion once US desks open.",
+                f"Sticking with {a1_tag} and {a2_tag} into the US open, or staying focused on {m_tag}? NFA.",
             ),
         }
 
@@ -1125,29 +1067,29 @@ def _enforce_length_bounds(
     question: str,
     macro: dict[str, str],
 ) -> str:
-    """Keep post comfortably within [450, 900] chars without dropping cashtags or NFA."""
+    """Keep post cleanly within [350, 600] chars without dropping cashtags or NFA."""
     if len(post) > MAX_POST_CHARS:
-        # Step 1: Trim secondary mechanism sentence cleanly
+        # Step 1: Trim secondary clause in mechanism
         short_mech = mechanism.split(",")[0].rstrip(".") + "."
         candidate = f"{hook}\n\n{body}\n\n{short_mech}\n\n{question}"
         if len(candidate) <= MAX_POST_CHARS:
             post = candidate
         else:
-            # Step 2: Trim parenthetical clauses in body except cashtags
-            compact_body = re.sub(r"\s*\([^)]{22,}\)", "", body)
+            # Step 2: Trim Fear & Greed tail clause from body if needed
+            compact_body = re.sub(
+                r"\s+(?:while|with)\s+Fear & Greed[^.]*",
+                "",
+                body,
+                flags=re.IGNORECASE,
+            )
             candidate2 = f"{hook}\n\n{compact_body}\n\n{short_mech}\n\n{question}"
             post = candidate2
 
     if len(post) < MIN_POST_CHARS:
-        extra = ""
         if macro.get("fg") and "fear & greed" not in post.lower():
-            extra = f" Broader sentiment remains guarded as {macro['fg']}."
-        elif macro.get("options") and "max pain" not in post.lower() and "dvol" not in post.lower():
-            extra = f" Derivatives context shows {macro['options']}."
-        elif macro.get("sc") and "stablecoin" not in post.lower():
-            extra = f" On-chain liquidity shows {macro['sc']}."
+            extra = f" Sentiment stays guarded as {macro['fg']}."
         else:
-            extra = " Two-way orderflow across spot and perpetuals remains the key signal to watch into the next session."
+            extra = " Two-way spot liquidity remains the key signal into the next session."
         post = f"{hook}\n\n{body}\n\n{mechanism}{extra}\n\n{question}"
 
     return post.strip()
@@ -1159,7 +1101,8 @@ def audit_post_logic(
     alt1: dict[str, Any],
     alt2: dict[str, Any],
 ) -> list[str]:
-    """Audit generated post for length, competitor leaks, anti-contradiction, and v3.2 signals."""
+    """Audit generated post for 350-600 chars, competitor leaks, AI Fact-Check safety,
+    anti-contradiction, cashtags, and A/B + NFA format."""
     issues: list[str] = []
     text = post_text.strip()
     lower = text.lower()
@@ -1170,6 +1113,15 @@ def audit_post_logic(
     for term in FORBIDDEN_COMPETITOR_TERMS:
         if term in lower:
             issues.append(f"Competitor platform name leaked: '{term}'.")
+
+    # AI Fact-Check safety: forbid internal / unverifiable micro-metrics in Square text
+    for phrase in FORBIDDEN_FACTCHECK_PHRASES:
+        if phrase in lower:
+            issues.append(f"Unverifiable micro-metric phrase '{phrase}' present in Square caption.")
+    if HOURLY_PACE_RE.search(text):
+        issues.append("Unverifiable hourly pace multiple (e.g. '0.7x hourly') present in Square caption.")
+    if OI_DELTA_RE.search(text):
+        issues.append("Unverifiable internal 1h/4h OI delta percentage present in Square caption.")
 
     # Anti-contradiction check: never claim rising/surging volume unless vol_spike >= 1.2 & 24h > 0
     if not _can_use_volume_expansion(alt1):
@@ -1195,10 +1147,6 @@ def audit_post_logic(
     expected_tags = {f"${major['base']}", f"${alt1['base']}", f"${alt2['base']}"}
     if tags != expected_tags:
         issues.append(f"Cashtag mismatch: got {sorted(tags)}, expected {sorted(expected_tags)}.")
-
-    # Check at least 1 v3.2 indicator is present
-    if not any(marker in lower for marker in V32_INDICATOR_MARKERS):
-        issues.append("Missing v3.2 intelligence indicator (orderflow / macro / options).")
 
     # Check A/B closing question + NFA
     last_line = text.splitlines()[-1].strip() if text.splitlines() else ""

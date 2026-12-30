@@ -1156,41 +1156,24 @@ def build_anomaly_chart_html(
 def _build_intel_snippet(
     lead: dict[str, Any], macro: dict[str, Any] | None
 ) -> str:
-    """Build one concise factual clause with real non-None Orderflow / On-chain metrics."""
+    """Build one concise factual clause using only publicly verifiable metrics
+    (7-day breakout & Fear & Greed Index) to avoid Binance Square AI Fact-Check flags.
+    Internal micro-metrics (taker buy %, hourly vol spike, 4h OI delta) remain on the
+    PNG chart and trigger engine only."""
     of = lead.get("orderflow") or {}
     parts: list[str] = []
 
-    tb24 = of.get("taker_buy_pct_24h")
-    vspike = of.get("vol_spike_ratio")
-    oi_d4 = of.get("oi_delta_4h_pct")
-    is_brk = of.get("is_7d_high_breakout")
+    if of.get("is_7d_high_breakout") is True:
+        parts.append("price cleared its 7-day high")
 
-    if tb24 is not None and vspike is not None:
-        parts.append(f"taker buy flow sits at {tb24:.0f}% with {vspike:.1f}x hourly volume")
-    elif tb24 is not None:
-        parts.append(f"24h taker buy share stands at {tb24:.0f}%")
-    elif vspike is not None:
-        parts.append(f"hourly volume is running at {vspike:.1f}x its 24h pace")
-
-    if is_brk is True:
-        parts.append("clearing its 7-day high")
-
-    if oi_d4 is not None:
-        parts.append(f"perp OI shifted {format_trader_pct(float(oi_d4), 1)} over 4h")
-
-    if len(parts) < 2 and isinstance(macro, dict):
+    if isinstance(macro, dict):
         fg = macro.get("fear_greed") or {}
-        sc = macro.get("stablecoins") or {}
         if fg.get("value") is not None and fg.get("classification"):
             parts.append(f"Fear & Greed sits at {fg['value']} ({fg['classification']})")
-        elif sc.get("stablecoin_7d_change_usd") is not None:
-            parts.append(
-                f"7d stablecoin supply changed {format_signed_compact_usd(sc['stablecoin_7d_change_usd'])}"
-            )
 
     if not parts:
         return ""
-    return " On the flow tape, " + ", ".join(parts[:2]) + "."
+    return " Broader context: " + ", while ".join(parts[:2]) + "."
 
 
 def resolve_safe_regime(lead: dict[str, Any]) -> str:
@@ -1318,28 +1301,28 @@ def build_discover_post(
     # - csh_*, ovl_*, dst_*, rot_* strictly avoid "squeezing higher", "rising spot volume", and "surging"
     templates: dict[str, tuple[str, str, str]] = {
         "slb_1": (
-            f"{lead_tag} broke out ({signal_short}) on heavy buyer aggression while $BTC stays steady near {btc_px}.",
-            "Sustained taker buying paired with expanding hourly turnover usually reflects genuine spot demand stepping up the book rather than thin-liquidity noise.",
+            f"{lead_tag} broke out ({signal_short}) on heavy spot demand while $BTC stays steady near {btc_px}.",
+            "Sustained spot demand paired with active turnover usually reflects genuine spot participation stepping up the book rather than thin-liquidity noise.",
             f"Does {lead_tag} hold above {lead_px} as spot bids rotate in, or cool off while $BTC and {peer_tag} lag? NFA.",
         ),
         "slb_2": (
             f"Spot buyers just took control of {lead_tag} ({signal_short}) even as $BTC trades quietly around {btc_px}.",
-            "When aggressive spot volume spikes alongside positive taker balance while majors consolidate, liquidity is typically rotating selectively into high-beta leaders.",
+            "When aggressive spot turnover expands while majors consolidate, liquidity is typically rotating selectively into high-beta leaders.",
             f"Follow-through breakout on {lead_tag}, or an intraday volume climax before attention rotates to {peer_tag} and $BTC? NFA.",
         ),
         "slb_3": (
             f"Aggressive spot flow propelled {lead_tag} ({signal_short}) away from $BTC near {btc_px} ({btc_24h} 24h).",
-            "High taker-buy dominance backed by multi-million turnover separates real spot accumulation from leverage-only wicks, though elevated pace needs follow-through bids.",
+            "Multi-million spot turnover separates real spot accumulation from leverage-only wicks, though elevated pace needs follow-through bids.",
             f"Are buyers defending {lead_tag} around {lead_px}, or taking quick profits relative to {peer_tag} and $BTC? NFA.",
         ),
         "ssq_1": (
             f"{lead_tag} is squeezing higher ({signal_short}) against crowded shorts while $BTC anchors near {btc_px}.",
-            "Expanding spot turnover into negative carry or shrinking open interest points to forced short covering driving sharp repricing across thinner altcoin order books.",
+            "Elevated spot turnover against negative carry points to forced short covering driving sharp repricing across thinner altcoin order books.",
             f"Does real spot demand sustain {lead_tag} after shorts clear, or does momentum fade once funding resets near {peer_tag} and $BTC? NFA.",
         ),
         "ssq_2": (
             f"Short-cover pressure just accelerated on {lead_tag} ({signal_short}) while $BTC holds a calm lane at {btc_px}.",
-            "When bears pay steep carry into upward price momentum and active hourly volume, mechanical buybacks can amplify volatility quickly until positioning normalizes.",
+            "When bears pay steep carry into upward price momentum and active turnover, mechanical buybacks can amplify volatility quickly until positioning normalizes.",
             f"Watching {lead_tag} for a sustained squeeze above {lead_px}, or expecting a post-unwind pullback toward $BTC and {peer_tag} pace? NFA.",
         ),
         "csh_1": (
@@ -1368,13 +1351,13 @@ def build_discover_post(
             f"Real breakout conviction on {lead_tag}, or crowded long leverage due for a reset relative to {peer_tag} and $BTC? NFA.",
         ),
         "dst_1": (
-            f"{lead_tag} pushed sharply higher ({signal_short}), yet taker orderflow shows sellers absorbing into strength near {btc_px} $BTC.",
-            "Large rallies paired with sub-50% taker buy share often highlight passive supply meeting late momentum bids, raising short-term mean-reversion risk.",
+            f"{lead_tag} pushed sharply higher ({signal_short}), yet overhead supply is meeting momentum bids near {btc_px} $BTC.",
+            "Large rallies running into steady passive supply often highlight profit-taking against late momentum bids, raising short-term mean-reversion risk.",
             f"Can {lead_tag} chew through overhead supply at {lead_px}, or stall out while liquidity shifts toward {peer_tag} and $BTC? NFA.",
         ),
         "dst_2": (
-            f"Watch the flow divergence on {lead_tag} ({signal_short}): price extended fast even as $BTC holds {btc_px} and net taker buying lags.",
-            "When price runs ahead of aggressive spot buying, order books can thin quickly if momentum buyers step back and early entries lock in gains.",
+            f"Watch the supply test on {lead_tag} ({signal_short}): price extended fast even as $BTC holds {btc_px} and momentum meets sellers.",
+            "When price runs ahead of sustained spot demand, order books can thin quickly if momentum buyers step back and early entries lock in gains.",
             f"Healthy consolidation above {lead_px} for {lead_tag}, or distribution risk creeping in next to $BTC and {peer_tag}? NFA.",
         ),
         "rot_1": (

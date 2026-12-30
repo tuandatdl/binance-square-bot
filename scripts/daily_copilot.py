@@ -268,7 +268,89 @@ def fetch_square_posts_for_symbol(symbol: str, limit: int = 2) -> list[dict[str,
             posts.sort(key=lambda x: x[0], reverse=True)
             return [p[1] for p in posts[:limit]]
 
-    return []
+    return fetch_square_post_ids_via_search(symbol, limit=limit)
+
+
+SQUARE_POST_ID_RE = re.compile(
+    r"binance\.com/(?:[a-z]{2}(?:-[A-Z]{2})?/)?square/post/(\d{10,20})"
+)
+
+
+def extract_square_post_ids_from_text(raw_text: str, limit: int = 2) -> list[str]:
+    """Extract unique Binance Square post IDs (10-20 digits) from raw RSS/HTML text."""
+    if not raw_text or limit <= 0:
+        return []
+    decoded = urllib.parse.unquote(raw_text)
+    seen: set[str] = set()
+    ids: list[str] = []
+    for source in (raw_text, decoded):
+        for post_id in SQUARE_POST_ID_RE.findall(source):
+            if post_id not in seen:
+                seen.add(post_id)
+                ids.append(post_id)
+                if len(ids) >= limit:
+                    return ids
+    return ids
+
+
+def fetch_square_post_ids_via_search(
+    symbol: str,
+    limit: int = 2,
+    urlopen_fn=urllib.request.urlopen,
+) -> list[dict[str, str]]:
+    """Free search fallback (Bing RSS -> DuckDuckGo HTML) when Square API is WAF-blocked.
+
+    Extracts real <POST_ID> values and builds native Binance App deep links:
+    https://app.binance.com/uni-qr/cpos/{post_id}.
+    """
+    clean_sym = re.sub(r"[^A-Za-z0-9]", "", str(symbol or "")).upper()
+    if not clean_sym or limit <= 0:
+        return []
+
+    encoded_sym = urllib.parse.quote(clean_sym)
+    search_urls = (
+        f"https://www.bing.com/search?format=rss&q=site%3Abinance.com%2Fen%2Fsquare%2Fpost+%22%24{encoded_sym}%22",
+        f"https://html.duckduckgo.com/html/?q=site%3Abinance.com%2Fen%2Fsquare%2Fpost+%22%24{encoded_sym}%22",
+    )
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/rss+xml, application/xml, text/html;q=0.9, */*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    collected_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for url in search_urls:
+        if len(collected_ids) >= limit:
+            break
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urlopen_fn(req, timeout=6) as resp:
+                status = getattr(resp, "status", resp.getcode())
+                if status != 200:
+                    continue
+                raw_body = resp.read().decode("utf-8", errors="replace")
+        except Exception:
+            continue
+
+        for post_id in extract_square_post_ids_from_text(raw_body, limit=limit):
+            if post_id not in seen_ids:
+                seen_ids.add(post_id)
+                collected_ids.append(post_id)
+                if len(collected_ids) >= limit:
+                    break
+
+    return [
+        {
+            "id": pid,
+            "url": f"https://app.binance.com/uni-qr/cpos/{pid}",
+            "snippet": f"${clean_sym} Square post",
+        }
+        for pid in collected_ids[:limit]
+    ]
 
 
 def collect_market_briefing() -> dict[str, Any]:
@@ -991,7 +1073,6 @@ def assemble_copilot_message(brief: dict[str, Any]) -> str:
         stats_line = " · ".join(stat_bits)
 
         live_posts = fetch_square_posts_for_symbol(sym, limit=2)
-        app_trade_url = f"https://app.binance.com/en/trade/{sym}_USDT"
         hashtag_url = f"https://www.binance.com/en/square/hashtag/{sym}"
 
         coin_lines: list[str] = [
@@ -999,11 +1080,10 @@ def assemble_copilot_message(brief: dict[str, Any]) -> str:
         ]
         if live_posts:
             for p_idx, post in enumerate(live_posts, start=1):
-                coin_lines.append(f"📱 Post #{p_idx}: {h(post['url'])}")
+                coin_lines.append(f"📱 App Post #{p_idx}: {h(post['url'])}")
         coin_lines.append(
-            f"📱 {h('App (vào coin -> bấm tab Square):')} {h(app_trade_url)}"
+            f"🌐 Web/Browser: {h(hashtag_url)} · Copy: <code>${h(sym)}</code>"
         )
-        coin_lines.append(f"🌐 Web/PC: {h(hashtag_url)}")
 
         comments = build_comments_for_coin(
             coin,
