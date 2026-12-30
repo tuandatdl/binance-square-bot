@@ -1,5 +1,5 @@
 {
-  "updated_at_utc": "2026-12-30T07:32:27Z",
+  "updated_at_utc": "2026-12-30T13:32:02Z",
   "template_history": [
     {
       "id": "dc_5",
@@ -10,6 +10,11 @@
       "id": "fp_3",
       "slot": "futures_pulse",
       "used_at_utc": "2026-12-30T07:32:27Z"
+    },
+    {
+      "id": "us_6",
+      "slot": "us_watchlist",
+      "used_at_utc": "2026-12-30T13:32:02Z"
     }
   ],
   "lead_history": [
@@ -22,6 +27,11 @@
       "coin": "NOT",
       "slot": "futures_pulse",
       "used_at_utc": "2026-12-30T07:32:27Z"
+    },
+    {
+      "coin": "ZEC",
+      "slot": "us_watchlist",
+      "used_at_utc": "2026-12-30T13:32:02Z"
     }
   ],
   "history": [
@@ -58,6 +68,23 @@
       "post_id": "404376565875565",
       "post_url": "https://app.binance.com/uni-qr/cpos/404376565875565?r=EX4D3A92&l=vi",
       "archive_file": "queue/published/2026-12-30_1430_futures_pulse.md"
+    },
+    {
+      "published_at_utc": "2026-12-30T13:32:02Z",
+      "date_vn": "2026-12-30",
+      "slot": "us_watchlist",
+      "time_code": "2030",
+      "template_id": "us_6",
+      "cashtags": [
+        "$BTC",
+        "$ZEC",
+        "$TAO"
+      ],
+      "lead_altcoin": "ZEC",
+      "publish_status": "published",
+      "post_id": "404464934625655",
+      "post_url": "https://app.binance.com/uni-qr/cpos/404464934625655?r=EX4D3A92&l=vi",
+      "archive_file": "queue/published/2026-12-30_2030_us_watchlist.md"
     }
   ]
 }
