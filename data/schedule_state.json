@@ -1,0 +1,36 @@
+{
+  "updated_at_utc": "2026-12-30T01:44:58Z",
+  "template_history": [
+    {
+      "id": "dc_5",
+      "slot": "daily_close",
+      "used_at_utc": "2026-12-30T01:44:58Z"
+    }
+  ],
+  "lead_history": [
+    {
+      "coin": "FRAX",
+      "slot": "daily_close",
+      "used_at_utc": "2026-12-30T01:44:58Z"
+    }
+  ],
+  "history": [
+    {
+      "published_at_utc": "2026-12-30T01:44:58Z",
+      "date_vn": "2026-12-30",
+      "slot": "daily_close",
+      "time_code": "0730",
+      "template_id": "dc_5",
+      "cashtags": [
+        "$BTC",
+        "$FRAX",
+        "$BANANA"
+      ],
+      "lead_altcoin": "FRAX",
+      "publish_status": "published",
+      "post_id": "404291166724911",
+      "post_url": "https://app.binance.com/uni-qr/cpos/404291166724911?r=EX4D3A92&l=vi",
+      "archive_file": "queue/published/2026-12-30_0730_daily_close.md"
+    }
+  ]
+}
