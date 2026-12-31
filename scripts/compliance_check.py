@@ -9,6 +9,7 @@ Exit codes:
     1 -> FAIL (or invalid input)
 """
 
+import datetime
 import os
 import re
 import sys
@@ -23,6 +24,7 @@ REQUIRED_CASHTAGS = 3
 MAJOR_CASHTAGS = {"$BTC", "$ETH", "$SOL", "$BNB"}
 # Match alphabetic crypto cashtags only (e.g. $BTC, $SOL), avoiding dollar amounts like $49.3K, $49,350, $60, or $728M
 CASHTAG_REGEX = re.compile(r"(?<![A-Za-z0-9])\$[A-Z]{2,10}\b")
+PUBLISHED_AT_REGEX = re.compile(r"^Published-At-UTC:\s*(\S+)\s*$", re.MULTILINE)
 
 FORBIDDEN_KEYWORDS = [
     "buy now",
@@ -44,6 +46,24 @@ URL_REGEX = re.compile(
 )
 
 DUPLICATE_WINDOW_SECONDS = 12 * 3600
+
+
+def _effective_post_timestamp(path: str, text: str, mtime: float) -> float:
+    """Use min(Published-At-UTC, mtime) when Published-At-UTC is present so fresh git checkouts
+    never falsely treat multi-day-old archived posts as modified within 12 hours."""
+    match = PUBLISHED_AT_REGEX.search(text)
+    if not match:
+        return mtime
+    raw = match.group(1).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return min(mtime, dt.timestamp())
+    except ValueError:
+        return mtime
 
 
 def extract_cashtags(text: str) -> set:
@@ -100,6 +120,9 @@ def check_duplicates(repo_root: str, target_path: str, draft_cashtags: set) -> l
                 with open(full_path, "r", encoding="utf-8") as fh:
                     other_text = fh.read()
             except OSError:
+                continue
+            eff_ts = _effective_post_timestamp(full_path, other_text, mtime)
+            if now - eff_ts > DUPLICATE_WINDOW_SECONDS:
                 continue
             other_tags = extract_cashtags(other_text)
             if other_tags == draft_cashtags:

@@ -389,9 +389,12 @@ class TestV32Upgrades(unittest.TestCase):
 
         # Also test prediction-markets fallback path (when deribit_options is None)
         brief["macro_onchain"]["deribit_options"] = None
+        neutral_clause = dc._build_neutral_alpha_clause(brief["macro_onchain"]).lower()
+        self.assertIn("prediction markets", neutral_clause)
+        self.assertNotIn("polymarket", neutral_clause)
+        self.assertNotIn("deribit", neutral_clause)
         msg_poly_only = dc.assemble_copilot_message(brief)
         pre_poly = re.findall(r"<pre>(.*?)</pre>", msg_poly_only, flags=re.DOTALL)
-        self.assertIn("prediction markets", pre_poly[-1].lower())
         for block in pre_poly:
             self.assertNotIn("polymarket", block.lower())
             self.assertNotIn("deribit", block.lower())

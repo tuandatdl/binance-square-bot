@@ -112,6 +112,9 @@ EXCLUDED_BASES = {
 SPOT_MIN_VOL_USD = 10_000_000.0
 PERP_MIN_OI_USD = 500_000.0
 TELEGRAM_CHUNK_LIMIT = 3850
+CASHTAG_IN_TEXT_RE = re.compile(r"(?<![A-Za-z0-9])\$[A-Z]{2,10}\b")
+PUBLISHED_AT_RE = re.compile(r"^Published-At-UTC:\s*(\S+)\s*$", re.MULTILINE)
+WIDGET_COOLDOWN_HOURS = 12.0
 
 
 def is_valid_altcoin(base: str) -> bool:
@@ -120,6 +123,213 @@ def is_valid_altcoin(base: str) -> bool:
         and base not in EXCLUDED_BASES
         and base not in MAJOR_BASES
     )
+
+
+def _parse_iso_utc(value: Any) -> datetime.datetime | None:
+    if not value or not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc)
+
+
+def collect_recent_auto_published_symbols(
+    now_utc: datetime.datetime | None = None,
+    published_dir: str | None = None,
+    anomaly_state_path: str | None = None,
+    window_hours: float = WIDGET_COOLDOWN_HOURS,
+) -> set[str]:
+    """Collect uppercase non-BTC $SYMBOLs published automatically in the last `window_hours`.
+
+    Scans:
+      1. `queue/published/*.md` (prefers `mtime`, bounded by `Published-At-UTC:` when present
+         so fresh git checkouts in CI do not treat days-old archived posts as recent).
+      2. `data/anomaly_state.json` (`coin_cooldowns` and `history` entries within the window).
+    """
+    now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    cutoff = now - datetime.timedelta(hours=float(window_hours))
+    pub_dir = published_dir or os.path.join(REPO_ROOT, "queue", "published")
+    anom_path = anomaly_state_path or os.path.join(REPO_ROOT, "data", "anomaly_state.json")
+
+    recent: set[str] = set()
+
+    if os.path.isdir(pub_dir):
+        for entry in sorted(os.listdir(pub_dir)):
+            if not entry.endswith(".md"):
+                continue
+            full_path = os.path.join(pub_dir, entry)
+            if not os.path.isfile(full_path):
+                continue
+
+            try:
+                mtime_dt = datetime.datetime.fromtimestamp(
+                    os.path.getmtime(full_path), tz=datetime.timezone.utc
+                )
+            except OSError:
+                mtime_dt = None
+
+            try:
+                with open(full_path, "r", encoding="utf-8") as fh:
+                    content = fh.read()
+            except OSError:
+                continue
+
+            pub_dt = None
+            m_pub = PUBLISHED_AT_RE.search(content)
+            if m_pub:
+                pub_dt = _parse_iso_utc(m_pub.group(1))
+
+            if mtime_dt is not None and pub_dt is not None:
+                # Honor mtime while preventing fresh git checkout from resurrecting old archives
+                eff_dt = min(mtime_dt, pub_dt)
+            else:
+                eff_dt = mtime_dt or pub_dt
+
+            if eff_dt is None or eff_dt < cutoff:
+                continue
+
+            body = content.split("\n---", 1)[0]
+            for tag in CASHTAG_IN_TEXT_RE.findall(body):
+                sym = tag[1:].upper()
+                if sym and sym != "BTC":
+                    recent.add(sym)
+
+            if entry.startswith("anomaly_") and entry.endswith(".md"):
+                parts = entry[:-3].split("_")
+                if len(parts) >= 4 and parts[-1].isalpha():
+                    slug_sym = parts[-1].upper()
+                    if slug_sym != "BTC":
+                        recent.add(slug_sym)
+
+    if os.path.isfile(anom_path):
+        try:
+            with open(anom_path, "r", encoding="utf-8") as fh:
+                state = json.load(fh)
+        except Exception:
+            state = None
+
+        if isinstance(state, dict):
+            cooldowns = state.get("coin_cooldowns")
+            if isinstance(cooldowns, dict):
+                for coin, ts_raw in cooldowns.items():
+                    ts_dt = _parse_iso_utc(ts_raw)
+                    sym = str(coin or "").strip().lstrip("$").upper()
+                    if sym and sym != "BTC" and ts_dt is not None and ts_dt >= cutoff:
+                        recent.add(sym)
+
+            history = state.get("history")
+            if isinstance(history, list):
+                for item in history:
+                    if not isinstance(item, dict):
+                        continue
+                    ts_dt = _parse_iso_utc(item.get("published_at_utc"))
+                    if ts_dt is None or ts_dt < cutoff:
+                        continue
+                    coin = str(item.get("coin") or "").strip().lstrip("$").upper()
+                    if coin and coin != "BTC":
+                        recent.add(coin)
+                    for tag in item.get("cashtags") or []:
+                        sym = str(tag or "").strip().lstrip("$").upper()
+                        if sym and sym != "BTC":
+                            recent.add(sym)
+
+    return recent
+
+
+def _widget_candidate_score(rec: dict[str, Any]) -> tuple[float, float]:
+    """Score liquid altcoins by clear 24h movement weighted by Binance Spot liquidity."""
+    move = abs(float(rec.get("change_24h_pct") or 0.0))
+    vol = float(rec.get("quote_vol_24h") or 0.0)
+    return (move * (1.0 + min(3.0, vol / 30_000_000.0)), vol)
+
+
+def select_manual_widget_altcoins(
+    spot_map: dict[str, dict[str, Any]],
+    recent_symbols: set[str],
+    min_vol_usd: float = SPOT_MIN_VOL_USD,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Select 2 distinct active Binance Spot USDT altcoins for Section 2 Manual Widget Post.
+
+    Priority:
+      1. Fresh (not in 12h auto-published `recent_symbols`) with >= $10M 24h Spot vol,
+         ranked by clear volatility + liquidity.
+      2. Fresh with highest available 24h Spot vol (if fewer than 2 coins meet $10M).
+      3. Fallback to recently auto-published altcoins ONLY if no other eligible altcoins exist.
+    """
+    recent_upper = {str(s).upper() for s in (recent_symbols or set())}
+    valid_alts = [
+        rec
+        for rec in spot_map.values()
+        if isinstance(rec, dict)
+        and is_valid_altcoin(str(rec.get("base") or ""))
+        and rec.get("has_spot", True)
+        and float(rec.get("quote_vol_24h") or 0.0) > 0.0
+    ]
+
+    fresh_liquid = sorted(
+        [
+            r
+            for r in valid_alts
+            if r["base"] not in recent_upper and float(r.get("quote_vol_24h") or 0.0) >= min_vol_usd
+        ],
+        key=_widget_candidate_score,
+        reverse=True,
+    )
+    fresh_other = sorted(
+        [
+            r
+            for r in valid_alts
+            if r["base"] not in recent_upper and float(r.get("quote_vol_24h") or 0.0) < min_vol_usd
+        ],
+        key=lambda r: (float(r.get("quote_vol_24h") or 0.0), abs(float(r.get("change_24h_pct") or 0.0))),
+        reverse=True,
+    )
+    recent_liquid = sorted(
+        [
+            r
+            for r in valid_alts
+            if r["base"] in recent_upper and float(r.get("quote_vol_24h") or 0.0) >= min_vol_usd
+        ],
+        key=_widget_candidate_score,
+        reverse=True,
+    )
+    recent_other = sorted(
+        [
+            r
+            for r in valid_alts
+            if r["base"] in recent_upper and float(r.get("quote_vol_24h") or 0.0) < min_vol_usd
+        ],
+        key=lambda r: (float(r.get("quote_vol_24h") or 0.0), abs(float(r.get("change_24h_pct") or 0.0))),
+        reverse=True,
+    )
+
+    picked: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for pool in (fresh_liquid, fresh_other, recent_liquid, recent_other):
+        for rec in pool:
+            if len(picked) >= 2:
+                break
+            if rec["base"] not in seen:
+                picked.append(rec)
+                seen.add(rec["base"])
+        if len(picked) >= 2:
+            break
+
+    if len(picked) < 2:
+        raise ValueError("Need at least 2 active Binance Spot USDT altcoins for Manual Widget Post.")
+    return picked[0], picked[1]
+
+
+def get_widget_sentiment_label(coin: dict[str, Any]) -> str:
+    """Return Binance Square sentiment label matching $ALT1's 24h price direction."""
+    return "Giảm giá" if float(coin.get("change_24h_pct") or 0.0) < 0.0 else "Tăng giá"
 
 
 def format_compact_usd(value: float | None, signed: bool = False) -> str:
@@ -486,11 +696,9 @@ def collect_market_briefing() -> dict[str, Any]:
             top3.append(candidate)
             picked_bases.add(candidate["base"])
 
-    spot_candidates_for_widget = [c for c in top3 if c.get("has_spot")] or spot_by_move[:3]
-    spotlight = max(
-        spot_candidates_for_widget,
-        key=lambda x: abs(float(x.get("change_24h_pct") or 0.0))
-        * (1.0 + min(3.0, float(x.get("quote_vol_24h") or 0.0) / 30_000_000.0)),
+    recent_auto_symbols = collect_recent_auto_published_symbols(now_utc=now_utc)
+    spotlight, widget_peer = select_manual_widget_altcoins(
+        spot_map, recent_auto_symbols, min_vol_usd=SPOT_MIN_VOL_USD
     )
 
     # Enrich BTC, Top 3, and Spotlight with real Spot Orderflow + 7D Breakout + 48h Rolling OI Deltas
@@ -561,6 +769,8 @@ def collect_market_briefing() -> dict[str, Any]:
         "btc": btc,
         "top3": top3,
         "spotlight": spotlight,
+        "widget_peer": widget_peer,
+        "recent_auto_symbols": sorted(recent_auto_symbols),
         "macro_onchain": macro_onchain,
         "opportunities": opportunities,
     }
@@ -862,77 +1072,119 @@ def build_manual_widget_post(
     spotlight: dict[str, Any],
     btc: dict[str, Any],
     macro: dict[str, Any] | None,
+    secondary: dict[str, Any] | None = None,
 ) -> str:
-    """Build 1 balanced two-sided English post for tonight's Manual Candle Chart Widget."""
-    base = spotlight["base"]
-    tag = f"${base}"
-    px = format_price(spotlight.get("price"))
-    pct_24h = float(spotlight.get("change_24h_pct") or 0.0)
-    pct_str = format_pct(pct_24h, 1)
-    vol_str = format_compact_usd(spotlight.get("quote_vol_24h"))
+    """Build 1 compact 4-paragraph English post (420-560 chars) for the Manual Candle Chart Widget.
+
+    Strictly uses 100% publicly verifiable data only: Spot price, 24h %, 24h range,
+    Binance Spot 24h volume, $BTC Perp OI, and Fear & Greed Index. Never includes
+    micro/derived metrics (Taker Buy, hourly volume, 4h OI delta, stablecoin 7d) or
+    competitor names. Always includes $BTC with '$' and matches directional wording to
+    $ALT1's 24h change sign.
+    """
+    base1 = str(spotlight["base"]).upper()
+    tag1 = f"${base1}"
+    px1 = format_price(spotlight.get("price"))
+    pct1 = float(spotlight.get("change_24h_pct") or 0.0)
+    pct1_str = format_pct(pct1, 1)
+    vol1_str = format_compact_usd(spotlight.get("quote_vol_24h"))
+
+    low_raw = to_float(spotlight.get("low_24h"))
+    high_raw = to_float(spotlight.get("high_24h"))
+    has_range = low_raw is not None and high_raw is not None and low_raw > 0 and high_raw > 0
+    low_px = format_price(low_raw) if has_range else px1
+    high_px = format_price(high_raw) if has_range else px1
+    mid_px = format_price((low_raw + high_raw) / 2.0) if has_range else px1
+    range_clause = f", range {low_px}–{high_px}" if has_range else ""
+
     btc_px = format_price(btc.get("price"))
-    btc_24h = format_pct(btc.get("change_24h_pct"), 1)
-    high_24h = format_price(spotlight.get("high_24h"))
-    low_24h = format_price(spotlight.get("low_24h"))
-    of = spotlight.get("orderflow") or {}
-
-    intel_bits: list[str] = []
-    if of.get("taker_buy_pct_24h") is not None:
-        intel_bits.append(f"24h Taker Buy sits at {of['taker_buy_pct_24h']:.0f}%")
-    if of.get("vol_spike_ratio") is not None:
-        intel_bits.append(f"hourly volume is running at {of['vol_spike_ratio']:.1f}x its 24h average")
-    if of.get("is_7d_high_breakout") is True:
-        intel_bits.append("price cleared its 7-day high")
-    if of.get("oi_delta_4h_pct") is not None:
-        intel_bits.append(f"4h perp OI shifted {format_pct(of['oi_delta_4h_pct'], 1)}")
-
-    # Weave neutral BTC options positioning / prediction-market context (NEVER names Deribit/Polymarket)
-    alpha_clause = _build_neutral_alpha_clause(macro)
-    if alpha_clause:
-        intel_bits.append(alpha_clause)
-    elif spotlight.get("open_interest_usd") and spotlight.get("funding_8h_eq_pct") is not None:
-        intel_bits.append(
-            f"market perp funding reads {format_funding_8h(spotlight['funding_8h_eq_pct'])} on {format_compact_usd(spotlight['open_interest_usd'])} OI"
-        )
-
-    macro_note = _macro_short_note(macro)
-    if macro_note:
-        intel_bits.append(f"broader sentiment shows {macro_note}")
-
-    context_block = (
-        "Tape check: " + "; ".join(intel_bits[:4]) + ".\n\n"
-        if intel_bits
-        else ""
+    btc_pct = float(btc.get("change_24h_pct") or 0.0)
+    btc_24h = format_pct(btc_pct, 1)
+    btc_vol = format_compact_usd(btc.get("quote_vol_24h"))
+    btc_oi = btc.get("open_interest_usd")
+    btc_state = (
+        "held"
+        if abs(btc_pct) < 2.0
+        else ("pushed" if btc_pct >= 0.0 else "pulled back")
     )
 
-    if pct_24h >= 0:
-        hook = (
-            f"{tag} stood out today with a {pct_str} move on {vol_str} in Binance Spot volume "
-            f"(24h range {low_24h}–{high_24h}) while $BTC held steady near {btc_px} ({btc_24h})."
+    fg = (macro or {}).get("fear_greed") or {}
+    fg_val = fg.get("value")
+    fg_cls = fg.get("classification")
+    if fg_val is not None and fg_cls:
+        fg_str = f"Fear & Greed {fg_val} ({fg_cls})"
+    elif fg_val is not None:
+        fg_str = f"Fear & Greed {fg_val}"
+    else:
+        fg_str = ""
+
+    if btc_oi and fg_str:
+        btc_ctx = f"$BTC perp OI sits at {format_compact_usd(btc_oi)}; {fg_str}."
+    elif fg_str:
+        btc_ctx = f"$BTC Spot vol sits at {btc_vol}; {fg_str}."
+    elif btc_oi:
+        btc_ctx = f"$BTC perp OI sits at {format_compact_usd(btc_oi)} on {btc_vol} Spot vol."
+    else:
+        btc_ctx = f"$BTC logged {btc_vol} in 24h Binance Spot vol."
+
+    verb1 = "rallied" if pct1 >= 0.0 else "slid"
+
+    if secondary and str(secondary.get("base") or "").upper() not in ("", base1, "BTC"):
+        base2 = str(secondary["base"]).upper()
+        tag2 = f"${base2}"
+        px2 = format_price(secondary.get("price"))
+        pct2 = float(secondary.get("change_24h_pct") or 0.0)
+        pct2_str = format_pct(pct2, 1)
+        vol2_str = format_compact_usd(secondary.get("quote_vol_24h"))
+        verb2 = "climbed" if pct2 >= 0.0 else "dropped"
+
+        if (pct1 >= 0.0) == (pct2 >= 0.0):
+            pair_hook = f"{tag1} {verb1} {pct1_str} and {tag2} {verb2} {pct2_str}"
+            btc_conn = "while"
+            tail = (
+                "selective rotation is active."
+                if pct1 >= 0.0
+                else "altcoin pressure splits from majors."
+            )
+        else:
+            pair_hook = f"{tag1} {verb1} {pct1_str} while {tag2} {verb2} {pct2_str}"
+            btc_conn = "as"
+            tail = "spot divergence is widening."
+
+        p1 = f"{pair_hook} {btc_conn} $BTC {btc_state} {btc_24h} near {btc_px}—{tail}"
+        p2 = (
+            f"Binance Spot 24h: {tag1} {px1} ({vol1_str} vol{range_clause}); "
+            f"{tag2} {px2} ({vol2_str} vol). {btc_ctx}"
         )
-        two_sided = (
-            f"{context_block}Two scenarios to watch on the {base}/USDT chart tonight:\n"
-            f"- Continuation case: Spot volume and buyer-side taker flow stay elevated above intraday mid-range while $BTC remains stable.\n"
-            f"- Reversal risk: Turnover thins out or net taker buying slips below 50%, leaving late momentum bids exposed to a pullback toward {low_24h}."
-        )
-        question = (
-            f"Does {tag} hold a higher base above {px} into the US session, or fade back into the range if $BTC stays quiet? NFA."
+        p4 = (
+            f"Chasing {tag1}, rotating to {tag2}, or waiting on $BTC? NFA."
+            if pct1 >= 0.0
+            else f"Waiting on a {tag1} base, watching {tag2}, or sticking with $BTC? NFA."
         )
     else:
-        hook = (
-            f"{tag} saw sharp volatility today, sliding {pct_str} near {px} on {vol_str} in Binance Spot turnover "
-            f"(24h range {low_24h}–{high_24h}) even as $BTC traded calmly around {btc_px} ({btc_24h})."
-        )
-        two_sided = (
-            f"{context_block}Two scenarios to watch on the {base}/USDT chart tonight:\n"
-            f"- Relief bounce case: Selling pressure exhausts near {low_24h} and taker buying recovers above 50% while $BTC stays steady.\n"
-            f"- Continuation downside risk: Weak bounces on fading turnover leave room for another leg lower if risk appetite cools."
-        )
-        question = (
-            f"Is {tag} building a high-volume floor near {px}, or still working through supply before stabilizing? NFA."
+        tail = "selective rotation is active." if pct1 >= 0.0 else "altcoin pressure splits from majors."
+        p1 = f"{tag1} {verb1} {pct1_str} near {px1} while $BTC {btc_state} {btc_24h} around {btc_px}—{tail}"
+        p2 = f"Binance Spot 24h: {tag1} at {px1} ({vol1_str} vol{range_clause}). {btc_ctx}"
+        p4 = (
+            f"Tracking {tag1} continuation here, or waiting for $BTC to lead? NFA."
+            if pct1 >= 0.0
+            else f"Watching {tag1} build a base here, or staying patient with $BTC? NFA."
         )
 
-    return f"{hook}\n\n{two_sided}\n\n{question}"
+    if pct1 >= 0.0:
+        p3 = (
+            f"{base1}/USDT watch:\n"
+            f"- Continuation: Holding {mid_px} mid-range keeps {high_px} in play.\n"
+            f"- Fade risk: Losing {low_px} 24h support invites a pullback."
+        )
+    else:
+        p3 = (
+            f"{base1}/USDT watch:\n"
+            f"- Continuation: Losing {low_px} 24h support extends downside.\n"
+            f"- Fade risk: Reclaiming {mid_px} mid-range signals dip absorption."
+        )
+
+    return f"{p1}\n\n{p2}\n\n{p3}\n\n{p4}"
 
 
 TELEGRAM_ALLOWED_TAGS = {"b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "a", "blockquote"}
@@ -1096,17 +1348,35 @@ def assemble_copilot_message(brief: dict[str, Any]) -> str:
         coin_lines.append(f"💬 <b>Comment B:</b>\n<pre>{h(comments[1])}</pre>")
         blocks.append("\n".join(coin_lines))
 
-    widget_post = build_manual_widget_post(spotlight, btc, macro)
+    widget_peer = brief.get("widget_peer")
+    if widget_peer is None:
+        for cand in top3:
+            if cand.get("base") and cand["base"] not in (spotlight["base"], "BTC"):
+                widget_peer = cand
+                break
+
+    widget_post = build_manual_widget_post(spotlight, btc, macro, secondary=widget_peer)
     spot_sym = spotlight["base"]
+    sentiment_label = get_widget_sentiment_label(spotlight)
+    header_tags = (
+        f"<code>${h(spot_sym)}</code> + <code>${h(widget_peer['base'])}</code>"
+        if widget_peer
+        else f"<code>${h(spot_sym)}</code>"
+    )
+    guide_line = (
+        f"Dán bài -> Gắn Widget nến {spot_sym}/USDT -> "
+        f"Chọn nhãn {sentiment_label} -> Đăng "
+        f"(nên đăng trước 20:00 hoặc sau 21:00 để tránh sát bài 20:30)"
+    )
 
     blocks.append(
         "\n".join(
             [
                 "━━━━━━━━━━━━━━━━━━━━",
-                f"<b>2️⃣ BÀI VIẾT THỦ CÔNG GẮN WIDGET TỐI NAY</b> (<code>${h(spot_sym)}</code>)",
+                f"<b>2️⃣ BÀI VIẾT THỦ CÔNG GẮN WIDGET TỐI NAY</b> ({header_tags})",
                 "━━━━━━━━━━━━━━━━━━━━",
                 f"<pre>{h(widget_post)}</pre>",
-                f"👉 {h(f'Thao tác: Mở app Binance -> Dán bài -> Gắn Candle Chart Widget cho {spot_sym}/USDT -> Đăng')}",
+                f"👉 {h(guide_line)}",
             ]
         )
     )
@@ -1314,10 +1584,18 @@ def main() -> None:
     message = assemble_copilot_message(brief)
     chunks = split_telegram_chunks(message)
 
+    peer_base = (brief.get("widget_peer") or {}).get("base")
+    widget_pair_txt = (
+        f"{brief['spotlight']['base']}/{peer_base}"
+        if peer_base
+        else brief["spotlight"]["base"]
+    )
+    cooldown_list = brief.get("recent_auto_symbols") or []
     print(
         f"[INFO] Assembled Copilot v3 HTML package: {len(message)} chars across {len(chunks)} Telegram chunk(s) "
         f"(chunk sizes: {[len(c) for c in chunks]}). "
-        f"Top 3: {', '.join(c['base'] for c in brief['top3'])} | Widget Spotlight: {brief['spotlight']['base']} | "
+        f"Top 3: {', '.join(c['base'] for c in brief['top3'])} | Widget Pair: {widget_pair_txt} "
+        f"(12h auto-cooldown skipped: {', '.join(cooldown_list) or 'none'}) | "
         f"Opportunities found: {len(brief.get('opportunities') or [])}"
     )
     print(f"[PASS] Telegram HTML validation passed for all {len(chunks)} chunk(s) (balanced tags, <= 4000 chars).")
