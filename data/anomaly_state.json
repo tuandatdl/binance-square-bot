@@ -1,10 +1,11 @@
 {
   "date_utc": "2026-12-31",
-  "daily_count": 1,
-  "last_post_utc": "2026-12-31T13:01:17Z",
+  "daily_count": 2,
+  "last_post_utc": "2026-12-31T19:01:41Z",
   "coin_cooldowns": {
     "BANANA": "2026-12-30T06:01:26Z",
-    "HOME": "2026-12-31T13:01:17Z"
+    "HOME": "2026-12-31T13:01:17Z",
+    "TURBO": "2026-12-31T19:01:41Z"
   },
   "history": [
     {
@@ -66,6 +67,22 @@
       "post_id": "404811275660573",
       "post_url": "https://app.binance.com/uni-qr/cpos/404811275660573?r=EX4D3A92&l=vi",
       "archive_file": "queue/published/anomaly_2026-12-31_2001_home.md"
+    },
+    {
+      "published_at_utc": "2026-12-31T19:01:41Z",
+      "publish_status": "published",
+      "coin": "TURBO",
+      "mode": "perp_funding",
+      "regime": "DISTRIBUTION_RISK",
+      "template_id": "dst_1",
+      "cashtags": [
+        "$TURBO",
+        "$BTC",
+        "$PROVE"
+      ],
+      "post_id": "404899845389973",
+      "post_url": "https://app.binance.com/uni-qr/cpos/404899845389973?r=EX4D3A92&l=vi",
+      "archive_file": "queue/published/anomaly_2027-01-01_0201_turbo.md"
     }
   ],
   "template_history": [
@@ -80,7 +97,11 @@
     {
       "id": "rot_1",
       "used_at_utc": "2026-12-31T13:01:17Z"
+    },
+    {
+      "id": "dst_1",
+      "used_at_utc": "2026-12-31T19:01:41Z"
     }
   ],
-  "daily_funding_count": 0
+  "daily_funding_count": 1
 }
