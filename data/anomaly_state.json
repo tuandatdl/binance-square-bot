@@ -1,11 +1,10 @@
 {
-  "date_utc": "2026-12-30",
+  "date_utc": "2026-12-31",
   "daily_count": 1,
-  "last_post_utc": "2026-12-30T06:01:26Z",
+  "last_post_utc": "2026-12-31T13:01:17Z",
   "coin_cooldowns": {
-    "MEME": "2026-12-29T09:26:47Z",
-    "INIT": "2026-12-29T11:01:26Z",
-    "BANANA": "2026-12-30T06:01:26Z"
+    "BANANA": "2026-12-30T06:01:26Z",
+    "HOME": "2026-12-31T13:01:17Z"
   },
   "history": [
     {
@@ -51,6 +50,22 @@
       "post_id": "404354196951318",
       "post_url": "https://app.binance.com/uni-qr/cpos/404354196951318?r=EX4D3A92&l=vi",
       "archive_file": "queue/published/anomaly_2026-12-30_1301_banana.md"
+    },
+    {
+      "published_at_utc": "2026-12-31T13:01:17Z",
+      "publish_status": "published",
+      "coin": "HOME",
+      "mode": "spot_1h",
+      "regime": "ACTIVE_ROTATION",
+      "template_id": "rot_1",
+      "cashtags": [
+        "$HOME",
+        "$BTC",
+        "$ENJ"
+      ],
+      "post_id": "404811275660573",
+      "post_url": "https://app.binance.com/uni-qr/cpos/404811275660573?r=EX4D3A92&l=vi",
+      "archive_file": "queue/published/anomaly_2026-12-31_2001_home.md"
     }
   ],
   "template_history": [
@@ -61,6 +76,10 @@
     {
       "id": "rot_2",
       "used_at_utc": "2026-12-30T06:01:26Z"
+    },
+    {
+      "id": "rot_1",
+      "used_at_utc": "2026-12-31T13:01:17Z"
     }
   ],
   "daily_funding_count": 0
