@@ -1,5 +1,5 @@
 {
-  "updated_at_utc": "2026-12-31T06:59:44Z",
+  "updated_at_utc": "2026-12-31T13:31:55Z",
   "template_history": [
     {
       "id": "dc_5",
@@ -25,6 +25,11 @@
       "id": "fp_5",
       "slot": "futures_pulse",
       "used_at_utc": "2026-12-31T06:59:44Z"
+    },
+    {
+      "id": "us_2",
+      "slot": "us_watchlist",
+      "used_at_utc": "2026-12-31T13:31:55Z"
     }
   ],
   "lead_history": [
@@ -52,6 +57,11 @@
       "coin": "PROVE",
       "slot": "futures_pulse",
       "used_at_utc": "2026-12-31T06:59:44Z"
+    },
+    {
+      "coin": "STRK",
+      "slot": "us_watchlist",
+      "used_at_utc": "2026-12-31T13:31:55Z"
     }
   ],
   "history": [
@@ -139,6 +149,23 @@
       "post_id": "404722419874118",
       "post_url": "https://app.binance.com/uni-qr/cpos/404722419874118?r=EX4D3A92&l=vi",
       "archive_file": "queue/published/2026-12-31_1430_futures_pulse.md"
+    },
+    {
+      "published_at_utc": "2026-12-31T13:31:55Z",
+      "date_vn": "2026-12-31",
+      "slot": "us_watchlist",
+      "time_code": "2030",
+      "template_id": "us_2",
+      "cashtags": [
+        "$BTC",
+        "$STRK",
+        "$ENJ"
+      ],
+      "lead_altcoin": "STRK",
+      "publish_status": "published",
+      "post_id": "404818800433392",
+      "post_url": "https://app.binance.com/uni-qr/cpos/404818800433392?r=EX4D3A92&l=vi",
+      "archive_file": "queue/published/2026-12-31_2030_us_watchlist.md"
     }
   ]
 }
