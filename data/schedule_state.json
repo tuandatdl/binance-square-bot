@@ -1,5 +1,5 @@
 {
-  "updated_at_utc": "2026-12-30T13:32:02Z",
+  "updated_at_utc": "2026-12-31T00:31:57Z",
   "template_history": [
     {
       "id": "dc_5",
@@ -15,6 +15,11 @@
       "id": "us_6",
       "slot": "us_watchlist",
       "used_at_utc": "2026-12-30T13:32:02Z"
+    },
+    {
+      "id": "dc_3",
+      "slot": "daily_close",
+      "used_at_utc": "2026-12-31T00:31:57Z"
     }
   ],
   "lead_history": [
@@ -32,6 +37,11 @@
       "coin": "ZEC",
       "slot": "us_watchlist",
       "used_at_utc": "2026-12-30T13:32:02Z"
+    },
+    {
+      "coin": "RED",
+      "slot": "daily_close",
+      "used_at_utc": "2026-12-31T00:31:57Z"
     }
   ],
   "history": [
@@ -85,6 +95,23 @@
       "post_id": "404464934625655",
       "post_url": "https://app.binance.com/uni-qr/cpos/404464934625655?r=EX4D3A92&l=vi",
       "archive_file": "queue/published/2026-12-30_2030_us_watchlist.md"
+    },
+    {
+      "published_at_utc": "2026-12-31T00:31:57Z",
+      "date_vn": "2026-12-31",
+      "slot": "daily_close",
+      "time_code": "0730",
+      "template_id": "dc_3",
+      "cashtags": [
+        "$BTC",
+        "$RED",
+        "$ENJ"
+      ],
+      "lead_altcoin": "RED",
+      "publish_status": "published",
+      "post_id": "404627117481175",
+      "post_url": "https://app.binance.com/uni-qr/cpos/404627117481175?r=EX4D3A92&l=vi",
+      "archive_file": "queue/published/2026-12-31_0730_daily_close.md"
     }
   ]
 }
