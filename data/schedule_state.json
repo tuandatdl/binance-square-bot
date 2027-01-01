@@ -1,5 +1,5 @@
 {
-  "updated_at_utc": "2026-12-31T13:31:55Z",
+  "updated_at_utc": "2027-01-01T00:32:02Z",
   "template_history": [
     {
       "id": "dc_5",
@@ -30,6 +30,11 @@
       "id": "us_2",
       "slot": "us_watchlist",
       "used_at_utc": "2026-12-31T13:31:55Z"
+    },
+    {
+      "id": "dc_6",
+      "slot": "daily_close",
+      "used_at_utc": "2027-01-01T00:32:02Z"
     }
   ],
   "lead_history": [
@@ -62,6 +67,11 @@
       "coin": "STRK",
       "slot": "us_watchlist",
       "used_at_utc": "2026-12-31T13:31:55Z"
+    },
+    {
+      "coin": "BANANA",
+      "slot": "daily_close",
+      "used_at_utc": "2027-01-01T00:32:02Z"
     }
   ],
   "history": [
@@ -166,6 +176,23 @@
       "post_id": "404818800433392",
       "post_url": "https://app.binance.com/uni-qr/cpos/404818800433392?r=EX4D3A92&l=vi",
       "archive_file": "queue/published/2026-12-31_2030_us_watchlist.md"
+    },
+    {
+      "published_at_utc": "2027-01-01T00:32:02Z",
+      "date_vn": "2027-01-01",
+      "slot": "daily_close",
+      "time_code": "0730",
+      "template_id": "dc_6",
+      "cashtags": [
+        "$BTC",
+        "$BANANA",
+        "$MINA"
+      ],
+      "lead_altcoin": "BANANA",
+      "publish_status": "published",
+      "post_id": "404981030993593",
+      "post_url": "https://app.binance.com/uni-qr/cpos/404981030993593?r=EX4D3A92&l=vi",
+      "archive_file": "queue/published/2027-01-01_0730_daily_close.md"
     }
   ]
 }
