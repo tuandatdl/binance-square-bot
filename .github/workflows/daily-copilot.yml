@@ -1,9 +1,7 @@
 name: Daily Manual Copilot (Telegram)
 
 on:
-  schedule:
-    # 12:30 UTC = 19:30 Asia/Ho_Chi_Minh (UTC+7) daily
-    - cron: '30 12 * * *'
+  # Triggered exclusively via workflow_dispatch (e.g. cron-job.org at 11:30 UTC / 18:30 VN)
   workflow_dispatch:
     inputs:
       dry_run:
