@@ -1,5 +1,5 @@
 {
-  "updated_at_utc": "2027-01-01T00:32:02Z",
+  "updated_at_utc": "2027-01-01T07:23:50Z",
   "template_history": [
     {
       "id": "dc_5",
@@ -35,14 +35,14 @@
       "id": "dc_6",
       "slot": "daily_close",
       "used_at_utc": "2027-01-01T00:32:02Z"
+    },
+    {
+      "id": "fp_4",
+      "slot": "futures_pulse",
+      "used_at_utc": "2027-01-01T07:23:50Z"
     }
   ],
   "lead_history": [
-    {
-      "coin": "FRAX",
-      "slot": "daily_close",
-      "used_at_utc": "2026-12-30T01:44:58Z"
-    },
     {
       "coin": "NOT",
       "slot": "futures_pulse",
@@ -72,6 +72,11 @@
       "coin": "BANANA",
       "slot": "daily_close",
       "used_at_utc": "2027-01-01T00:32:02Z"
+    },
+    {
+      "coin": "PROVE",
+      "slot": "futures_pulse",
+      "used_at_utc": "2027-01-01T07:23:50Z"
     }
   ],
   "history": [
@@ -193,6 +198,23 @@
       "post_id": "404981030993593",
       "post_url": "https://app.binance.com/uni-qr/cpos/404981030993593?r=EX4D3A92&l=vi",
       "archive_file": "queue/published/2027-01-01_0730_daily_close.md"
+    },
+    {
+      "published_at_utc": "2027-01-01T07:23:50Z",
+      "date_vn": "2027-01-01",
+      "slot": "futures_pulse",
+      "time_code": "1430",
+      "template_id": "fp_4",
+      "cashtags": [
+        "$BTC",
+        "$PROVE",
+        "$BIGTIME"
+      ],
+      "lead_altcoin": "PROVE",
+      "publish_status": "published",
+      "post_id": "405082236272507",
+      "post_url": "https://app.binance.com/uni-qr/cpos/405082236272507?r=EX4D3A92&l=vi",
+      "archive_file": "queue/published/2027-01-01_1430_futures_pulse.md"
     }
   ]
 }
