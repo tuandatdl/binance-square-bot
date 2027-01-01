@@ -1347,6 +1347,50 @@ def execute_scheduled_publish(
     }
 
 
+def sync_slot_chart(
+    *,
+    slot: str,
+    market_data: dict[str, Any],
+    target_png_path: str,
+    featured_symbol: str,
+    fallback_png_path: str,
+    render_chart_fn: Callable[..., str] | None = None,
+) -> str:
+    """Re-render the slot's Minimal Swiss Card PNG with featured_symbol=alt1 so hero & text match 100%.
+
+    Falls back safely to fallback_png_path if rendering raises any unexpected error.
+    """
+    try:
+        if render_chart_fn is not None:
+            rendered = render_chart_fn(
+                slot=slot,
+                data=market_data,
+                out_path=target_png_path,
+                featured_symbol=featured_symbol,
+            )
+            resolved = rendered or target_png_path
+        else:
+            from generate_chart import render_slot_chart
+
+            resolved = render_slot_chart(
+                slot=slot,
+                data=market_data,
+                out_path=target_png_path,
+                featured_symbol=featured_symbol,
+            )
+        if os.path.isfile(resolved) and os.path.getsize(resolved) > 0:
+            print(f"[INFO] Synced {slot} chart hero to ${featured_symbol} -> {resolved}")
+            return resolved
+        raise RuntimeError(f"Rendered chart file missing or empty: {resolved}")
+    except Exception as exc:
+        print(
+            f"[WARN] Failed to re-render synced chart for {slot} (featured=${featured_symbol}): "
+            f"{exc}. Falling back to existing chart: {fallback_png_path}",
+            file=sys.stderr,
+        )
+        return fallback_png_path
+
+
 def run_scheduled_post(
     *,
     slot_arg: str = "auto",
@@ -1360,8 +1404,9 @@ def run_scheduled_post(
     publish_fn: Callable[..., dict[str, Any]] = publish_post,
     telegram_fn: Callable[[str], bool] | None = send_telegram_alert,
     binance_spot_bases: set[str] | None = None,
+    render_chart_fn: Callable[..., str] | None = None,
 ) -> dict[str, Any]:
-    """Orchestrate a complete fixed-slot run (safe duplicate check -> copy -> compliance -> publish)."""
+    """Orchestrate a complete fixed-slot run (safe duplicate check -> copy -> chart sync -> compliance -> publish)."""
     now = now_utc or utc_now()
     slot = resolve_slot(slot_arg, now)
     now_vn = now.astimezone(VN_TZ)
@@ -1410,6 +1455,23 @@ def run_scheduled_post(
         recent_24h_leads=recent_ctx["recent_24h_leads"],
         recent_12h_sets=recent_ctx["recent_12h_sets"],
         binance_spot_bases=binance_spot_bases,
+    )
+
+    # 3b. Re-render paired Swiss Card PNG synced to alt1 (safe fallback to existing chart_png on error)
+    if dry_run:
+        logs_dir = os.path.join(REPO_ROOT, "logs")
+        os.makedirs(logs_dir, exist_ok=True)
+        target_chart_png = os.path.join(logs_dir, f"scheduled_dry_run_{slot}.png")
+    else:
+        target_chart_png = chart_png
+
+    active_chart_png = sync_slot_chart(
+        slot=slot,
+        market_data=market_data,
+        target_png_path=target_chart_png,
+        featured_symbol=alt1["base"],
+        fallback_png_path=chart_png,
+        render_chart_fn=render_chart_fn,
     )
 
     seed_str = f"{date_vn}:{slot}:{major['base']}:{alt1['base']}:{alt2['base']}"
@@ -1466,7 +1528,7 @@ def run_scheduled_post(
             )
             print(
                 f"Cashtags: ${major['base']}, ${alt1['base']}, ${alt2['base']} | "
-                f"Chart: {chart_png}"
+                f"Chart: {active_chart_png} (Hero synced: ${alt1['base']})"
             )
             print(f"24h Lead Cooldown Detected: {sorted(recent_ctx['recent_24h_leads'])}")
             print(f"Preview saved: {draft_md}")
@@ -1479,7 +1541,8 @@ def run_scheduled_post(
                 "slot": slot,
                 "template_id": template_id,
                 "cashtags": [f"${major['base']}", f"${alt1['base']}", f"${alt2['base']}"],
-                "chart_png": chart_png,
+                "featured_symbol": alt1["base"],
+                "chart_png": active_chart_png,
                 "draft_md": draft_md,
                 "post_text": post_text,
                 "compliance_passed": True,
@@ -1493,7 +1556,7 @@ def run_scheduled_post(
             alt1=alt1,
             alt2=alt2,
             post_text=post_text,
-            chart_png_path=chart_png,
+            chart_png_path=active_chart_png,
             state=state,
             state_path=state_file,
             published_dir=pub_dir,
@@ -1505,6 +1568,7 @@ def run_scheduled_post(
             "action": pub_res.get("status", "published"),
             "slot": slot,
             "template_id": template_id,
+            "featured_symbol": alt1["base"],
             **pub_res,
         }
     finally:

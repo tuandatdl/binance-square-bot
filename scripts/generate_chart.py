@@ -17,7 +17,7 @@ import json
 import os
 import struct
 import sys
-from typing import Any
+from typing import Any, Optional
 
 from playwright.sync_api import sync_playwright
 
@@ -996,11 +996,81 @@ def find_major(majors: list[dict], symbol: str) -> dict | None:
     return majors[0] if majors else None
 
 
-def build_daily_close_html(data: dict) -> str:
+def _normalize_featured_symbol(featured_symbol: Optional[str]) -> Optional[str]:
+    """Normalize a featured coin ticker (e.g. '$BANANA', 'BANANAUSDT', 'banana') to base uppercase."""
+    if not featured_symbol:
+        return None
+    base = strip_usdt(str(featured_symbol).strip().upper().lstrip("$"))
+    return base or None
+
+
+def _find_spot_or_perp_for_featured(data: dict, feat_base: str) -> Optional[dict]:
+    """Locate featured coin in top_spot_movers, major_pairs, or top_futures_funding,
+    cross-enriching Spot entries with Perp funding/OI if present."""
+    all_movers = data.get("top_spot_movers", []) or []
+    all_majors = data.get("major_pairs", []) or []
+    all_funding = data.get("top_futures_funding", []) or []
+
+    perp_by_base: dict[str, dict] = {}
+    for p in all_funding:
+        b = str(p.get("asset") or strip_usdt(p.get("symbol", ""))).upper()
+        if b:
+            perp_by_base[b] = p
+
+    for item in all_movers:
+        if strip_usdt(item.get("symbol", "")).upper() == feat_base:
+            rec = dict(item)
+            perp = perp_by_base.get(feat_base)
+            if perp:
+                rec.setdefault("openInterestUsd", perp.get("openInterestUsd"))
+                rec.setdefault("fundingRate8hEquivPercent", perp.get("fundingRate8hEquivPercent"))
+                rec.setdefault("lastFundingRatePercent", perp.get("lastFundingRatePercent"))
+            return rec
+
+    for item in all_majors:
+        if strip_usdt(item.get("symbol", "")).upper() == feat_base:
+            return dict(item)
+
+    if feat_base in perp_by_base:
+        p = perp_by_base[feat_base]
+        return {
+            "symbol": f"{feat_base}USDT",
+            "asset": feat_base,
+            "price": p.get("markPrice"),
+            "priceChangePercent": p.get("priceChangePercent"),
+            "quoteVolume": p.get("quoteVolume"),
+            "openInterestUsd": p.get("openInterestUsd"),
+            "fundingRate8hEquivPercent": p.get("fundingRate8hEquivPercent"),
+            "lastFundingRatePercent": p.get("lastFundingRatePercent"),
+            "orderflow": p.get("orderflow"),
+        }
+
+    return None
+
+
+def _find_perp_for_featured(data: dict, feat_base: str) -> Optional[dict]:
+    """Locate featured coin in top_futures_funding (or major_pairs with perp funding)."""
+    for item in data.get("top_futures_funding", []) or []:
+        b = str(item.get("asset") or strip_usdt(item.get("symbol", ""))).upper()
+        if b == feat_base:
+            return dict(item)
+
+    for item in data.get("major_pairs", []) or []:
+        b = strip_usdt(item.get("symbol", "")).upper()
+        if b == feat_base and item.get("fundingRate8hEquivPercent") is not None:
+            rec = dict(item)
+            rec["asset"] = b
+            rec.setdefault("markPrice", item.get("price"))
+            return rec
+
+    return None
+
+
+def build_daily_close_html(data: dict, featured_symbol: Optional[str] = None) -> str:
     """07:30 Daily Close:
-    Hero = Top #1 Altcoin Mover (>$10M 24h Spot Vol)
+    Hero = Featured altcoin (when passed & found in Spot/Perp data) or Top #1 Altcoin Mover (>$10M 24h Spot Vol)
     Bottom-Left = BTC Anchor
-    Right = Top 5 Altcoin Spot Movers + Major Pairs reference strip.
+    Right = Top 5 Altcoin Spot Movers + Major Pairs reference strip (highlights featured row if present).
     """
     majors = data.get("major_pairs", [])[:4]
     movers = data.get("top_spot_movers", [])[:5]
@@ -1009,15 +1079,38 @@ def build_daily_close_html(data: dict) -> str:
     btc = find_major(majors, "BTCUSDT")
     other_majors = [m for m in majors if m.get("symbol") != "BTCUSDT"][:3]
 
-    # Hero selection: Top #1 altcoin mover (> $10M vol), fallback to top major if empty
-    hero_item = movers[0] if movers else (
-        max(majors, key=lambda x: abs(float(x.get("priceChangePercent") or 0.0)))
-        if majors
-        else None
-    )
-    hero_kicker = (
-        "#1 Altcoin Spot Mover · >$10M Vol" if movers else "Top Major Spot Mover"
-    )
+    feat_base = _normalize_featured_symbol(featured_symbol)
+    featured_item = _find_spot_or_perp_for_featured(data, feat_base) if feat_base else None
+
+    if featured_item is not None:
+        hero_item = featured_item
+        h_base = strip_usdt(hero_item.get("symbol", "")).upper()
+        rank_pos = next(
+            (i + 1 for i, m in enumerate(movers) if strip_usdt(m.get("symbol", "")).upper() == h_base),
+            None,
+        )
+        if rank_pos == 1:
+            hero_kicker = "#1 Altcoin Spot Mover · >$10M Vol"
+            hero_pill_label = "24h Leader"
+        elif rank_pos is not None:
+            hero_kicker = f"#{rank_pos} Altcoin Spot Mover · >$10M Vol"
+            hero_pill_label = "Spotlight"
+        else:
+            hero_kicker = "Spotlight Spot Mover · >$10M Vol"
+            hero_pill_label = "Spotlight"
+    else:
+        # Hero selection: Top #1 altcoin mover (> $10M vol), fallback to top major if empty
+        hero_item = movers[0] if movers else (
+            max(majors, key=lambda x: abs(float(x.get("priceChangePercent") or 0.0)))
+            if majors
+            else None
+        )
+        hero_kicker = (
+            "#1 Altcoin Spot Mover · >$10M Vol" if movers else "Top Major Spot Mover"
+        )
+        hero_pill_label = "24h Leader"
+
+    hero_base = strip_usdt(hero_item.get("symbol", "")).upper() if hero_item else None
 
     if hero_item:
         h_asset = strip_usdt(hero_item.get("symbol", ""))
@@ -1033,7 +1126,7 @@ def build_daily_close_html(data: dict) -> str:
             <div class="kicker"><span class="kicker-mark"></span><span>{esc(hero_kicker)}</span></div>
             <div class="hero-asset-row">
               <div class="hero-symbol">{esc(h_asset)}<span class="hero-symbol-sub">/ USDT</span></div>
-              <span class="pill {h_tone} dir-pill">24h Leader</span>
+              <span class="pill {h_tone} dir-pill">{esc(hero_pill_label)}</span>
             </div>
             <div class="hero-value-block">
               <div class="hero-metric num {h_tone}{h_size_cls}">{esc(h_pct_str)}</div>
@@ -1084,7 +1177,7 @@ def build_daily_close_html(data: dict) -> str:
     else:
         btc_html = ""
 
-    # Right table: Top 5 Altcoin Spot Movers
+    # Right table: Top 5 Altcoin Spot Movers (always strictly ranked; highlight featured row if present)
     mover_rows_html = []
     if movers:
         max_abs = max([abs(float(m.get("priceChangePercent") or 0.0)) for m in movers] + [1.0])
@@ -1095,12 +1188,16 @@ def build_daily_close_html(data: dict) -> str:
             vol = format_compact_usd(item.get("quoteVolume"))
             tone = tone_class(pct)
             bar_pct = max(6.0, min(100.0, (abs(pct) / max_abs) * 100.0))
-            rank_badge = (
-                '<span class="rank-top num">01</span>'
-                if idx == 0
-                else f'<span class="rank num">{idx + 1:02d}</span>'
+            is_highlighted = (
+                asset.upper() == hero_base if featured_item is not None else idx == 0
             )
-            top_cls = " is-top" if idx == 0 else ""
+            rank_num = f"{idx + 1:02d}"
+            rank_badge = (
+                f'<span class="rank-top num">{rank_num}</span>'
+                if is_highlighted
+                else f'<span class="rank num">{rank_num}</span>'
+            )
+            top_cls = " is-top" if is_highlighted else ""
             mover_rows_html.append(
                 f"""
                 <div class="t-row daily-cols{top_cls}">
@@ -1186,11 +1283,11 @@ def build_daily_close_html(data: dict) -> str:
     )
 
 
-def build_futures_pulse_html(data: dict) -> str:
+def build_futures_pulse_html(data: dict, featured_symbol: Optional[str] = None) -> str:
     """14:30 Futures Pulse:
-    Hero = Most prominent Perp Funding extreme (8h-eq %) + OI & 1h rate
+    Hero = Featured perpetual pair (when passed & found) or #1 Perp Funding extreme (8h-eq %) + OI & 1h rate
     Bottom-Left = Major Perp OI Snapshot (BTC & ETH)
-    Right = Market Perp Funding & OI Overview table with diverging skew bars.
+    Right = Market Perp Funding & OI Overview table with diverging skew bars (highlights featured row if present).
     """
     funding_items = data.get("top_futures_funding", [])[:5]
     majors = data.get("major_pairs", [])[:4]
@@ -1199,14 +1296,42 @@ def build_futures_pulse_html(data: dict) -> str:
     btc = find_major(majors, "BTCUSDT")
     eth = find_major(majors, "ETHUSDT")
 
-    # Hero: #1 skewed perpetual pair
-    if funding_items:
-        top = funding_items[0]
+    feat_base = _normalize_featured_symbol(featured_symbol)
+    featured_item = _find_perp_for_featured(data, feat_base) if feat_base else None
+
+    if featured_item is not None:
+        top = featured_item
+        top_base = str(top.get("asset") or strip_usdt(top.get("symbol", ""))).upper()
+        rank_pos = next(
+            (
+                i + 1
+                for i, item in enumerate(funding_items)
+                if str(item.get("asset") or strip_usdt(item.get("symbol", ""))).upper() == top_base
+            ),
+            None,
+        )
+        if rank_pos == 1:
+            hero_kicker = "#1 Market Perp Funding Skew"
+        elif rank_pos is not None:
+            hero_kicker = f"#{rank_pos} Market Perp Funding Skew"
+        else:
+            hero_kicker = "Spotlight Perp Funding Skew"
+    else:
+        top = funding_items[0] if funding_items else None
+        top_base = (
+            str(top.get("asset") or strip_usdt(top.get("symbol", ""))).upper()
+            if top
+            else None
+        )
+        hero_kicker = "#1 Market Perp Funding Skew"
+
+    # Hero: featured or #1 skewed perpetual pair
+    if top is not None:
         asset = top.get("asset") or strip_usdt(top.get("symbol", ""))
         rate_8h = float(top.get("fundingRate8hEquivPercent") or 0.0)
         rate_1h = float(top.get("lastFundingRatePercent") or 0.0)
         oi_usd = top.get("openInterestUsd")
-        mark_px = top.get("markPrice")
+        mark_px = top.get("markPrice") if top.get("markPrice") is not None else top.get("price")
         t = tone_class(rate_8h)
         dir_label = (
             "Shorts Pay Longs"
@@ -1218,7 +1343,7 @@ def build_futures_pulse_html(data: dict) -> str:
         hero_html = f"""
         <section class="card card-hero">
           <div>
-            <div class="kicker"><span class="kicker-mark"></span><span>#1 Market Perp Funding Skew</span></div>
+            <div class="kicker"><span class="kicker-mark"></span><span>{esc(hero_kicker)}</span></div>
             <div class="hero-asset-row">
               <div class="hero-symbol">{esc(asset)}<span class="hero-symbol-sub" style="margin-left:1px;">-PERP</span></div>
               <span class="pill {t} dir-pill">{esc(dir_label)}</span>
@@ -1281,7 +1406,7 @@ def build_futures_pulse_html(data: dict) -> str:
         else ""
     )
 
-    # Right table: Top 5 Market Perp Funding & OI
+    # Right table: Top 5 Market Perp Funding & OI (always strictly ranked; highlight featured row if present)
     rows_html = []
     if funding_items:
         max_abs = max(
@@ -1297,12 +1422,16 @@ def build_futures_pulse_html(data: dict) -> str:
             t = tone_class(rate_8h)
             # Diverging bar spans up to 50% of track width from center
             half_width = max(3.0, min(49.0, (abs(rate_8h) / max_abs) * 49.0))
-            rank_badge = (
-                '<span class="rank-top num">01</span>'
-                if idx == 0
-                else f'<span class="rank num">{idx + 1:02d}</span>'
+            is_highlighted = (
+                str(asset).upper() == top_base if featured_item is not None else idx == 0
             )
-            top_cls = " is-top" if idx == 0 else ""
+            rank_num = f"{idx + 1:02d}"
+            rank_badge = (
+                f'<span class="rank-top num">{rank_num}</span>'
+                if is_highlighted
+                else f'<span class="rank num">{rank_num}</span>'
+            )
+            top_cls = " is-top" if is_highlighted else ""
             rows_html.append(
                 f"""
                 <div class="t-row futures-cols{top_cls}">
@@ -1384,11 +1513,11 @@ def build_futures_pulse_html(data: dict) -> str:
     )
 
 
-def build_us_watchlist_html(data: dict) -> str:
+def build_us_watchlist_html(data: dict, featured_symbol: Optional[str] = None) -> str:
     """20:30 US Session Watchlist:
-    Hero = BTC price & 24h change benchmark + Spot Vol / Perp OI / Funding
-    Bottom-Left = Major Liquidity anchors (ETH, SOL, BNB)
-    Right = High-liquidity Altcoins watchlist ahead of US session (sorted by 24h Spot Vol).
+    Hero = Featured altcoin (when passed & found in Spot/Perp data) or BTC benchmark + Vol / OI / Funding
+    Bottom-Left = Major Liquidity anchors (BTC/ETH/SOL when altcoin featured, else ETH/SOL/BNB)
+    Right = High-liquidity Altcoins watchlist ahead of US session (sorted by 24h Spot Vol; highlights featured row).
     """
     majors = data.get("major_pairs", [])[:4]
     movers = data.get("top_spot_movers", [])[:5]
@@ -1404,7 +1533,98 @@ def build_us_watchlist_html(data: dict) -> str:
         reverse=True,
     )[:5]
 
-    if btc:
+    feat_base = _normalize_featured_symbol(featured_symbol)
+    featured_item = (
+        _find_spot_or_perp_for_featured(data, feat_base)
+        if feat_base and feat_base != "BTC"
+        else None
+    )
+
+    if featured_item is not None:
+        f_asset = str(
+            featured_item.get("asset") or strip_usdt(featured_item.get("symbol", ""))
+        ).upper()
+        f_px = format_price(featured_item.get("price"))
+        f_pct_raw = featured_item.get("priceChangePercent")
+        f_pct = float(f_pct_raw) if f_pct_raw is not None else 0.0
+        f_tone = tone_class(f_pct_raw)
+        f_vol = format_compact_usd(featured_item.get("quoteVolume"))
+        f_oi = featured_item.get("openInterestUsd")
+        f_fund = featured_item.get("fundingRate8hEquivPercent")
+        rank_pos = next(
+            (
+                i + 1
+                for i, item in enumerate(alt_watchlist)
+                if strip_usdt(item.get("symbol", "")).upper() == f_asset
+            ),
+            None,
+        )
+        if rank_pos == 1:
+            hero_kicker = "#1 Pre-US Liquidity Focus"
+        elif rank_pos is not None:
+            hero_kicker = f"#{rank_pos} Pre-US Liquidity Focus"
+        else:
+            hero_kicker = "Spotlight Pre-US Watchlist"
+        size_cls = " size-md" if len(f_px) >= 8 else ""
+
+        stat2_label = "Perp OI" if f_oi is not None else "24h Change"
+        stat2_val = (
+            format_compact_usd(f_oi)
+            if f_oi is not None
+            else format_pct(f_pct_raw, 2)
+        )
+        stat2_cls = "" if f_oi is not None else f" {f_tone}"
+
+        if f_fund is not None:
+            stat3_label = "Funding 8h-eq"
+            stat3_val = format_pct(f_fund, 3)
+            stat3_cls = f" {tone_class(f_fund)}" if abs(float(f_fund)) >= 0.005 else ""
+        else:
+            stat3_label = "Watchlist Rank"
+            stat3_val = f"#{rank_pos:02d}" if rank_pos is not None else "Spot"
+            stat3_cls = ""
+
+        pill_html = (
+            f'<span class="pill {f_tone} hero-pill num">{esc(format_pct(f_pct, 2))}</span>'
+            if f_pct_raw is not None
+            else '<span class="pill gold dir-pill">Spotlight</span>'
+        )
+
+        hero_html = f"""
+        <section class="card card-hero">
+          <div>
+            <div class="kicker"><span class="kicker-mark"></span><span>{esc(hero_kicker)}</span></div>
+            <div class="hero-asset-row">
+              <div class="hero-symbol">{esc(f_asset)}<span class="hero-symbol-sub">/ USDT</span></div>
+              {pill_html}
+            </div>
+            <div class="hero-value-block">
+              <div class="hero-metric num{size_cls}" style="color:var(--ink);">{esc(f_px)}</div>
+              <div class="hero-caption">Binance Spot Price · Pre-US Liquidity Focus</div>
+              {render_orderflow_pills(featured_item.get("orderflow"))}
+            </div>
+          </div>
+          <div class="hero-stats cols-3">
+            <div>
+              <div class="stat-label">24h Spot Vol</div>
+              <div class="stat-val compact num">{esc(f_vol)}</div>
+            </div>
+            <div>
+              <div class="stat-label">{esc(stat2_label)}</div>
+              <div class="stat-val compact num{stat2_cls}">{esc(stat2_val)}</div>
+            </div>
+            <div>
+              <div class="stat-label">{esc(stat3_label)}</div>
+              <div class="stat-val compact num{stat3_cls}">{esc(stat3_val)}</div>
+            </div>
+          </div>
+        </section>
+        """
+        anchor_majors = [
+            m for m in majors if strip_usdt(m.get("symbol", "")).upper() != f_asset
+        ][:3]
+        highlight_base = f_asset
+    elif btc:
         btc_px = format_price(btc.get("price"))
         btc_pct = float(btc.get("priceChangePercent") or 0.0)
         btc_tone = tone_class(btc_pct)
@@ -1445,16 +1665,20 @@ def build_us_watchlist_html(data: dict) -> str:
           </div>
         </section>
         """
+        anchor_majors = other_majors
+        highlight_base = None
     else:
         hero_html = """
         <section class="card card-hero">
           <div class="empty-state">BTC benchmark data unavailable</div>
         </section>
         """
+        anchor_majors = other_majors
+        highlight_base = None
 
-    # Bottom-left: Major Liquidity anchors (ETH, SOL, BNB)
+    # Bottom-left: Major Liquidity anchors (BTC/ETH/SOL when altcoin featured, else ETH/SOL/BNB)
     major_rows = []
-    for m in other_majors:
+    for m in anchor_majors:
         sym = strip_usdt(m.get("symbol", ""))
         px = format_price(m.get("price"))
         pct = float(m.get("priceChangePercent") or 0.0)
@@ -1489,7 +1713,7 @@ def build_us_watchlist_html(data: dict) -> str:
         else ""
     )
 
-    # Right table: High-Liquidity Altcoins Watchlist
+    # Right table: High-Liquidity Altcoins Watchlist (always ranked by 24h Vol; highlight featured row if present)
     watch_rows = []
     if alt_watchlist:
         max_vol = max([float(a.get("quoteVolume") or 0.0) for a in alt_watchlist] + [1.0])
@@ -1501,13 +1725,17 @@ def build_us_watchlist_html(data: dict) -> str:
             vol_str = format_compact_usd(vol_num)
             t = tone_class(pct)
             bar_pct = max(10.0, min(100.0, (vol_num / max_vol) * 100.0))
-            rank_badge = (
-                '<span class="rank-top num">01</span>'
-                if idx == 0
-                else f'<span class="rank num">{idx + 1:02d}</span>'
+            is_highlighted = (
+                asset.upper() == highlight_base if highlight_base is not None else idx == 0
             )
-            top_cls = " is-top" if idx == 0 else ""
-            bar_cls = "gold" if idx == 0 else "ink"
+            rank_num = f"{idx + 1:02d}"
+            rank_badge = (
+                f'<span class="rank-top num">{rank_num}</span>'
+                if is_highlighted
+                else f'<span class="rank num">{rank_num}</span>'
+            )
+            top_cls = " is-top" if is_highlighted else ""
+            bar_cls = "gold" if is_highlighted else "ink"
             watch_rows.append(
                 f"""
                 <div class="t-row us-cols{top_cls}">
@@ -1619,6 +1847,49 @@ def render_charts(charts: list[tuple[str, str, str]]) -> None:
                 )
         finally:
             browser.close()
+
+
+SLOT_HTML_BUILDERS = {
+    "daily_close": build_daily_close_html,
+    "futures_pulse": build_futures_pulse_html,
+    "us_watchlist": build_us_watchlist_html,
+}
+
+
+def build_slot_html(
+    slot: str,
+    data: dict,
+    featured_symbol: Optional[str] = None,
+) -> str:
+    """Build Minimal Swiss Card HTML for one fixed slot with optional featured_symbol hero sync."""
+    builder = SLOT_HTML_BUILDERS.get(slot)
+    if builder is None:
+        raise ValueError(f"Unsupported chart slot: {slot}")
+    return builder(data, featured_symbol=featured_symbol)
+
+
+def render_slot_chart(
+    slot: str,
+    data: dict,
+    out_path: str,
+    featured_symbol: Optional[str] = None,
+) -> str:
+    """Render a single fixed-slot PNG atomically with optional featured_symbol hero sync."""
+    html_doc = build_slot_html(slot, data, featured_symbol=featured_symbol)
+    out_abs = os.path.abspath(out_path)
+    out_dir = os.path.dirname(out_abs)
+    os.makedirs(out_dir, exist_ok=True)
+    tmp_path = os.path.join(out_dir, f".tmp_{slot}_{os.getpid()}.png")
+    try:
+        render_charts([(slot, tmp_path, html_doc)])
+        os.replace(tmp_path, out_abs)
+        return out_path
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def main() -> None:

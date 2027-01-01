@@ -1176,9 +1176,20 @@ def _build_intel_snippet(
     return " Broader context: " + ", while ".join(parts[:2]) + "."
 
 
+SPOT_UP_VERBS = ("surged", "spiked", "rallied")
+SPOT_DOWN_VERBS = ("sold off", "dropped", "slid")
+
+
+def pick_spot_move_verb(pct: float, seed_str: str = "", offset: int = 0) -> str:
+    """Return a direction-accurate verb for a Spot % move (never upward phrasing on negative %)."""
+    verbs = SPOT_UP_VERBS if float(pct) >= 0.0 else SPOT_DOWN_VERBS
+    base_idx = int(hashlib.sha256(seed_str.encode("utf-8")).hexdigest(), 16) % len(verbs)
+    return verbs[(base_idx + offset) % len(verbs)]
+
+
 def resolve_safe_regime(lead: dict[str, Any]) -> str:
-    """Double-check regime against hard price & volume gates so breakout/squeeze copy
-    is NEVER rendered when change_24h_pct <= 0 or vol_spike_ratio < 1.5."""
+    """Double-check regime against hard price & volume gates so breakout/squeeze/rally copy
+    is NEVER rendered when direction or volume conditions are unmet."""
     of = lead.get("orderflow") or {}
     regime = of.get("regime") or "ACTIVE_ROTATION"
     chg_24h = lead.get("change_24h_pct")
@@ -1198,7 +1209,15 @@ def resolve_safe_regime(lead: dict[str, Any]) -> str:
             return "CROWDED_SHORTS" if (f8 is not None and float(f8) <= -0.15) else "ACTIVE_ROTATION"
 
     if regime == "SPOT_LED_BREAKOUT":
-        if not verified_up_and_vol:
+        if not (verified_up_and_vol and (chg_1h is None or float(chg_1h) >= 0.0)):
+            return "CROWDED_SHORTS" if (f8 is not None and float(f8) <= -0.35) else "ACTIVE_ROTATION"
+
+    if regime == "DISTRIBUTION_RISK":
+        if not (
+            chg_24h is not None
+            and float(chg_24h) > 0.0
+            and (chg_1h is None or float(chg_1h) >= 0.0)
+        ):
             return "CROWDED_SHORTS" if (f8 is not None and float(f8) <= -0.35) else "ACTIVE_ROTATION"
 
     return regime
@@ -1213,7 +1232,7 @@ def build_discover_post(
 ) -> str:
     """Build a crisp, Discover-compliant English post from the 14-template regime bank.
 
-    Guards against any breakout/squeeze phrasing unless change_24h_pct > 0 and vol_spike_ratio >= 1.5.
+    Guards against any breakout/squeeze/upward phrasing unless direction & volume gates pass.
     """
     lead_tag = f"${lead['base']}"
     peer_tag = f"${peer['base']}"
@@ -1225,15 +1244,25 @@ def build_discover_post(
     lead_px = format_trader_price(lead.get("price"))
     intel_sentence = _build_intel_snippet(lead, macro)
 
-    # Guard template_id against mismatch with verified price & volume conditions
+    pct_1h = float(lead.get("change_1h_pct") or 0.0)
+
+    # Guard template_id against mismatch with verified price, direction & volume conditions
     safe_regime = resolve_safe_regime(lead)
     if template_id.startswith(("ssq_", "slb_")) and safe_regime not in ("SHORT_SQUEEZE", "SPOT_LED_BREAKOUT"):
         template_id = (
             REGIME_TEMPLATE_IDS.get(safe_regime) or REGIME_TEMPLATE_IDS["ACTIVE_ROTATION"]
         )[0]
+    if template_id.startswith("dst_") and safe_regime != "DISTRIBUTION_RISK":
+        template_id = (
+            REGIME_TEMPLATE_IDS.get(safe_regime) or REGIME_TEMPLATE_IDS["ACTIVE_ROTATION"]
+        )[0]
+    if mode == "spot_1h":
+        if pct_1h < 0.0 and not template_id.startswith("rot_"):
+            template_id = "rot_2" if template_id.endswith("_2") else "rot_1"
+        elif template_id.startswith(("csh_", "ovl_")):
+            template_id = "rot_2" if template_id.endswith("_2") else "rot_1"
 
     if mode == "spot_1h":
-        pct_1h = float(lead.get("change_1h_pct") or 0.0)
         pct_1h_str = format_trader_pct(pct_1h, 1)
         lead_vol = format_compact_usd(lead.get("quote_vol_24h"))
         lead_24h = format_trader_pct(float(lead.get("change_24h_pct") or 0.0), 1)
@@ -1253,6 +1282,30 @@ def build_discover_post(
             f"({lead_24h} over 24h), while {peer_clause}.{intel_sentence}"
         )
         signal_short = f"{pct_1h_str} in 1h"
+
+        verb_seed = f"{lead['base']}:{pct_1h:.2f}"
+        spot_verb_1 = pick_spot_move_verb(pct_1h, verb_seed, offset=0)
+        spot_verb_2 = pick_spot_move_verb(pct_1h, verb_seed, offset=1)
+        rot_1_hook = (
+            f"{lead_tag} {spot_verb_1} ({signal_short}) while $BTC keeps a tight range near {btc_px}."
+        )
+        rot_2_hook = (
+            f"{lead_tag} {spot_verb_2} ({signal_short}) in sharp intraday action even as $BTC sits steady at {btc_px}."
+        )
+        if pct_1h >= 0.0:
+            rot_1_q = (
+                f"Does {lead_tag} hold above {lead_px}, or fade back once attention rotates toward {peer_tag} and $BTC? NFA."
+            )
+            rot_2_q = (
+                f"Tracking {lead_tag} for continuation above {lead_px}, or expecting momentum to cool back toward $BTC and {peer_tag}? NFA."
+            )
+        else:
+            rot_1_q = (
+                f"Does {lead_tag} stabilize near {lead_px}, or stay under pressure while attention rotates toward {peer_tag} and $BTC? NFA."
+            )
+            rot_2_q = (
+                f"Watching {lead_tag} for a bounce off {lead_px}, or expecting downside pressure to linger beside $BTC and {peer_tag}? NFA."
+            )
     else:
         rate_8h = float(lead.get("funding_8h_eq_pct") or 0.0)
         rate_1h = float(lead.get("funding_1h_pct") or 0.0)
@@ -1295,10 +1348,23 @@ def build_discover_post(
             f"and {peer_detail}.{intel_sentence}"
         )
         signal_short = f"{rate_8h_str} market perp funding"
+        rot_1_hook = (
+            f"{lead_tag} perp positioning diverged ({signal_short}) while $BTC keeps a tight range near {btc_px}."
+        )
+        rot_2_hook = (
+            f"Intraday derivatives volatility concentrated in {lead_tag} ({signal_short}) even as $BTC sits steady at {btc_px}."
+        )
+        rot_1_q = (
+            f"Does {lead_tag} stay in play around {lead_px}, or cool back once attention rotates toward {peer_tag} and $BTC? NFA."
+        )
+        rot_2_q = (
+            f"Tracking {lead_tag} for continuation here, or expecting volatility to cool back toward $BTC and {peer_tag}? NFA."
+        )
 
     # 14 audited regime-aware templates:
-    # - ONLY slb_* and ssq_* use breakout/squeeze/rising language (hard-gated on change_24h > 0 & vol_spike >= 1.5)
-    # - csh_*, ovl_*, dst_*, rot_* strictly avoid "squeezing higher", "rising spot volume", and "surging"
+    # - ONLY slb_* and ssq_* use breakout/squeeze language (hard-gated on change_24h > 0, chg_1h >= 0 & vol_spike >= 1.5)
+    # - csh_*, ovl_*, dst_*, rot_* strictly avoid "broke away", "squeezing higher", "rising spot volume", and "surging"
+    # - rot_1 / rot_2 in spot_1h mode use sign-matched verbs: ("surged","spiked","rallied") vs ("sold off","dropped","slid")
     templates: dict[str, tuple[str, str, str]] = {
         "slb_1": (
             f"{lead_tag} broke out ({signal_short}) on heavy spot demand while $BTC stays steady near {btc_px}.",
@@ -1361,14 +1427,14 @@ def build_discover_post(
             f"Healthy consolidation above {lead_px} for {lead_tag}, or distribution risk creeping in next to $BTC and {peer_tag}? NFA.",
         ),
         "rot_1": (
-            f"{lead_tag} just broke away ({signal_short}) while $BTC keeps a tight range near {btc_px}.",
+            rot_1_hook,
             "Isolated intraday moves on solid turnover point to selective trader rotation across altcoin order books rather than broad market-wide repricing.",
-            f"Does {lead_tag} stay in play around {lead_px}, or fade back once attention rotates toward {peer_tag} and $BTC? NFA.",
+            rot_1_q,
         ),
         "rot_2": (
-            f"Intraday volatility just concentrated in {lead_tag} ({signal_short}) even as $BTC sits steady at {btc_px}.",
+            rot_2_hook,
             "Fast single-name swings against calm major pairs typically test whether real two-way liquidity sticks beyond the initial impulse bar.",
-            f"Tracking {lead_tag} for continuation here, or expecting volatility to cool back toward $BTC and {peer_tag}? NFA.",
+            rot_2_q,
         ),
     }
 
