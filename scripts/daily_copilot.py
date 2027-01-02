@@ -1077,10 +1077,11 @@ def build_manual_widget_post(
     """Build 1 compact 4-paragraph English post (420-560 chars) for the Manual Candle Chart Widget.
 
     Strictly uses 100% publicly verifiable data only: Spot price, 24h %, 24h range,
-    Binance Spot 24h volume, $BTC Perp OI, and Fear & Greed Index. Never includes
+    Binance Spot 24h volume, BTC Perp OI, and Fear & Greed Index. Never includes
     micro/derived metrics (Taker Buy, hourly volume, 4h OI delta, stablecoin 7d) or
-    competitor names. Always includes $BTC with '$' and matches directional wording to
-    $ALT1's 24h change sign.
+    competitor names. Attaches '$' to each coin ($ALT1, $ALT2, $BTC) exactly once in
+    paragraph 1 (total 3 $cashtag occurrences across the entire post) and uses bare
+    tickers in paragraphs 2-4 to satisfy Binance Square's 3-coin editor limit.
     """
     base1 = str(spotlight["base"]).upper()
     tag1 = f"${base1}"
@@ -1119,15 +1120,20 @@ def build_manual_widget_post(
         fg_str = ""
 
     if btc_oi and fg_str:
-        btc_ctx = f"$BTC perp OI sits at {format_compact_usd(btc_oi)}; {fg_str}."
+        btc_ctx = f"BTC perp OI sits at {format_compact_usd(btc_oi)}; {fg_str}."
     elif fg_str:
-        btc_ctx = f"$BTC Spot vol sits at {btc_vol}; {fg_str}."
+        btc_ctx = f"BTC Spot vol sits at {btc_vol}; {fg_str}."
     elif btc_oi:
-        btc_ctx = f"$BTC perp OI sits at {format_compact_usd(btc_oi)} on {btc_vol} Spot vol."
+        btc_ctx = f"BTC perp OI sits at {format_compact_usd(btc_oi)} on {btc_vol} Spot vol."
     else:
-        btc_ctx = f"$BTC logged {btc_vol} in 24h Binance Spot vol."
+        btc_ctx = f"BTC logged {btc_vol} in 24h Binance Spot vol."
 
     verb1 = "rallied" if pct1 >= 0.0 else "slid"
+    negative_tail = (
+        "altcoin selling is outpacing majors."
+        if btc_pct < 0.0
+        else "altcoin pressure splits from majors."
+    )
 
     if secondary and str(secondary.get("base") or "").upper() not in ("", base1, "BTC"):
         base2 = str(secondary["base"]).upper()
@@ -1141,11 +1147,7 @@ def build_manual_widget_post(
         if (pct1 >= 0.0) == (pct2 >= 0.0):
             pair_hook = f"{tag1} {verb1} {pct1_str} and {tag2} {verb2} {pct2_str}"
             btc_conn = "while"
-            tail = (
-                "selective rotation is active."
-                if pct1 >= 0.0
-                else "altcoin pressure splits from majors."
-            )
+            tail = "selective rotation is active." if pct1 >= 0.0 else negative_tail
         else:
             pair_hook = f"{tag1} {verb1} {pct1_str} while {tag2} {verb2} {pct2_str}"
             btc_conn = "as"
@@ -1153,22 +1155,22 @@ def build_manual_widget_post(
 
         p1 = f"{pair_hook} {btc_conn} $BTC {btc_state} {btc_24h} near {btc_px}—{tail}"
         p2 = (
-            f"Binance Spot 24h: {tag1} {px1} ({vol1_str} vol{range_clause}); "
-            f"{tag2} {px2} ({vol2_str} vol). {btc_ctx}"
+            f"Binance Spot 24h: {base1} {px1} ({vol1_str} vol{range_clause}); "
+            f"{base2} {px2} ({vol2_str} vol). {btc_ctx}"
         )
         p4 = (
-            f"Chasing {tag1}, rotating to {tag2}, or waiting on $BTC? NFA."
+            f"Chasing {base1}, rotating to {base2}, or waiting on BTC? NFA."
             if pct1 >= 0.0
-            else f"Waiting on a {tag1} base, watching {tag2}, or sticking with $BTC? NFA."
+            else f"Waiting on a {base1} base, watching {base2}, or sticking with BTC? NFA."
         )
     else:
-        tail = "selective rotation is active." if pct1 >= 0.0 else "altcoin pressure splits from majors."
+        tail = "selective rotation is active." if pct1 >= 0.0 else negative_tail
         p1 = f"{tag1} {verb1} {pct1_str} near {px1} while $BTC {btc_state} {btc_24h} around {btc_px}—{tail}"
-        p2 = f"Binance Spot 24h: {tag1} at {px1} ({vol1_str} vol{range_clause}). {btc_ctx}"
+        p2 = f"Binance Spot 24h: {base1} at {px1} ({vol1_str} vol{range_clause}). {btc_ctx}"
         p4 = (
-            f"Tracking {tag1} continuation here, or waiting for $BTC to lead? NFA."
+            f"Tracking {base1} continuation here, or waiting for BTC to lead? NFA."
             if pct1 >= 0.0
-            else f"Watching {tag1} build a base here, or staying patient with $BTC? NFA."
+            else f"Watching {base1} build a base here, or staying patient with BTC? NFA."
         )
 
     if pct1 >= 0.0:

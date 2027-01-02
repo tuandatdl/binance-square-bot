@@ -2,8 +2,9 @@
 """Unit tests for Daily Copilot Section 2 (Manual Widget Post) upgrades:
   1. 12h cooldown avoids symbols published in queue/published/ and data/anomaly_state.json
      (falling back only if no fresh eligible altcoins remain).
-  2. Exact 3 unique $cashtags ($ALT1, $ALT2, $BTC — always with $ on $BTC),
-     mobile-friendly 4-paragraph layout within 380-600 chars.
+  2. Exact 3 total $cashtag occurrences ($ALT1, $ALT2, $BTC — each with '$' once in
+     paragraph 1, bare symbols in paragraphs 2-4), mobile-friendly 4-paragraph layout
+     within 380-600 chars.
   3. Zero unverifiable micro-metrics (Taker Buy, hourly volume, hourly pace, 4h perp OI,
      stablecoin 7d) and zero competitor exchange names in Section 2 text.
   4. Direction consistency: sentiment label (Tăng giá / Giảm giá), action guide line,
@@ -198,7 +199,8 @@ class TestDailyCopilotManualWidget(unittest.TestCase):
             self.assertEqual({fb1["base"], fb2["base"]}, {"HOME", "ENJ"})
 
     def test_2_exact_three_unique_cashtags_with_btc_dollar_and_length_bounds(self):
-        btc = _make_btc()
+        btc_up = _make_btc()
+        btc_down = dict(_make_btc(), change_24h_pct=-2.4)
         macro = _make_macro()
         cases = [
             (_make_coin("NEAR", 3.42, 14.8, 64_200_000.0, 2.95, 3.58), _make_coin("ARB", 0.812, 9.4, 48_500_000.0)),
@@ -206,24 +208,46 @@ class TestDailyCopilotManualWidget(unittest.TestCase):
             (_make_coin("PEPE", 0.0000123, -14.2, 125_000_000.0, 0.0000101, 0.0000145), _make_coin("SHIB", 0.0000145, -7.8, 98_500_000.0)),
             (_make_coin("TAO", 312.5, 8.6, 52_000_000.0, 285.0, 320.0), _make_coin("SUI", 1.85, -5.1, 88_000_000.0)),
         ]
-        for alt1, alt2 in cases:
-            for m in (macro, {"fear_greed": None}):
-                post = dc.build_manual_widget_post(alt1, btc, m, secondary=alt2)
-                tags = set(CASHTAG_RE.findall(post))
-                expected = {f"${alt1['base']}", f"${alt2['base']}", "$BTC"}
-                self.assertEqual(tags, expected, f"Expected exact 3 tags {expected}, got {tags}\n{post}")
-                self.assertIn("$BTC", post)
-                # Ensure no bare 'BTC' without '$'
-                self.assertIsNone(
-                    re.search(r"(?<!\$)\bBTC\b", post),
-                    f"Found bare BTC without '$' in:\n{post}",
-                )
-                self.assertGreaterEqual(len(post), 380, f"Post too short ({len(post)} chars):\n{post}")
-                self.assertLessEqual(len(post), 600, f"Post too long ({len(post)} chars):\n{post}")
-                paragraphs = [p for p in post.strip().split("\n\n") if p.strip()]
-                self.assertEqual(len(paragraphs), 4, f"Expected 4 paragraphs, got {len(paragraphs)}:\n{post}")
-                self.assertTrue(post.strip().endswith("NFA."), f"Post must end with NFA.:\n{post}")
-                self.assertNotIn("stood out today", post.lower())
+        for btc in (btc_up, btc_down):
+            for alt1, alt2 in cases:
+                for m in (macro, {"fear_greed": None}):
+                    post = dc.build_manual_widget_post(alt1, btc, m, secondary=alt2)
+                    all_matches = CASHTAG_RE.findall(post)
+                    expected = {f"${alt1['base']}", f"${alt2['base']}", "$BTC"}
+                    self.assertEqual(
+                        len(all_matches),
+                        3,
+                        f"Expected exact 3 total $cashtag occurrences, got {len(all_matches)} ({all_matches})\n{post}",
+                    )
+                    self.assertEqual(
+                        set(all_matches),
+                        expected,
+                        f"Expected exact 3 unique tags {expected}, got {set(all_matches)}\n{post}",
+                    )
+                    paragraphs = [p for p in post.strip().split("\n\n") if p.strip()]
+                    self.assertEqual(len(paragraphs), 4, f"Expected 4 paragraphs, got {len(paragraphs)}:\n{post}")
+                    p1_matches = CASHTAG_RE.findall(paragraphs[0])
+                    self.assertEqual(
+                        len(p1_matches),
+                        3,
+                        f"Expected all 3 $cashtags in paragraph 1, got {p1_matches}\n{post}",
+                    )
+                    self.assertEqual(set(p1_matches), expected)
+                    self.assertIn("$BTC", paragraphs[0])
+                    self.assertIsNone(
+                        re.search(r"(?<!\$)\bBTC\b", paragraphs[0]),
+                        f"Found bare BTC without '$' in paragraph 1:\n{paragraphs[0]}",
+                    )
+                    rest = "\n\n".join(paragraphs[1:])
+                    self.assertEqual(
+                        CASHTAG_RE.findall(rest),
+                        [],
+                        f"Found repeated $cashtag(s) in paragraphs 2-4:\n{rest}",
+                    )
+                    self.assertGreaterEqual(len(post), 380, f"Post too short ({len(post)} chars):\n{post}")
+                    self.assertLessEqual(len(post), 600, f"Post too long ({len(post)} chars):\n{post}")
+                    self.assertTrue(post.strip().endswith("NFA."), f"Post must end with NFA.:\n{post}")
+                    self.assertNotIn("stood out today", post.lower())
 
     def test_3_no_unverifiable_micro_metrics_or_competitor_names_in_section_2(self):
         btc = _make_btc()
@@ -319,6 +343,35 @@ class TestDailyCopilotManualWidget(unittest.TestCase):
                 re.search(required_pattern, first_para_lower),
                 f"Missing matching directional verb for {pct_24h}% in:\n{widget_text}",
             )
+
+    def test_5_negative_hook_matches_btc_direction(self):
+        macro = _make_macro()
+        alt1 = _make_coin("ZEC", 38.4, -9.2, 54_000_000.0, 36.1, 42.8)
+        alt2 = _make_coin("ENA", 0.512, -7.4, 71_000_000.0, 0.49, 0.56)
+
+        # When alt1, alt2, and BTC are all negative -> "altcoin selling is outpacing majors"
+        for btc_pct in (-0.8, -3.4):
+            btc_red = dict(_make_btc(), change_24h_pct=btc_pct)
+            post = dc.build_manual_widget_post(alt1, btc_red, macro, secondary=alt2)
+            p1 = post.split("\n\n")[0]
+            self.assertIn("altcoin selling is outpacing majors.", p1)
+            self.assertNotIn("altcoin pressure splits from majors", p1)
+            all_matches = CASHTAG_RE.findall(post)
+            self.assertEqual(len(all_matches), 3, f"Got {all_matches}\n{post}")
+
+            # Also verify no-secondary fallback when both alt1 and BTC are negative
+            post_single = dc.build_manual_widget_post(alt1, btc_red, macro, secondary=None)
+            p1_single = post_single.split("\n\n")[0]
+            self.assertIn("altcoin selling is outpacing majors.", p1_single)
+            self.assertNotIn("altcoin pressure splits from majors", p1_single)
+            self.assertEqual(len(CASHTAG_RE.findall(post_single)), 2)
+
+        # When altcoins are negative while BTC is positive -> "altcoin pressure splits from majors."
+        btc_green = dict(_make_btc(), change_24h_pct=1.2)
+        post_split = dc.build_manual_widget_post(alt1, btc_green, macro, secondary=alt2)
+        p1_split = post_split.split("\n\n")[0]
+        self.assertIn("altcoin pressure splits from majors.", p1_split)
+        self.assertNotIn("altcoin selling is outpacing majors", p1_split)
 
 
 if __name__ == "__main__":
