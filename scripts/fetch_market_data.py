@@ -430,7 +430,7 @@ def build_market_snapshot(spot_24hr, hl_payload) -> dict:
     except Exception as exc:
         print(f"[WARN] Failed to update market_history.json (non-fatal): {exc}", file=sys.stderr)
 
-    # 6. Macro, On-chain, Options & Prediction Markets (fault-isolated per source, never crashes pipeline)
+    # 6. Macro, On-chain, Options, Prediction & Institutional Signals (fault-isolated per source)
     try:
         macro_onchain = fetch_macro_onchain()
     except Exception as exc:
@@ -442,6 +442,8 @@ def build_market_snapshot(spot_24hr, hl_payload) -> dict:
             "dex_volume": None,
             "deribit_options": None,
             "polymarket_odds": [],
+            "btc_etf_flow": None,
+            "btc_futures_positioning": None,
         }
 
     return {
@@ -450,6 +452,8 @@ def build_market_snapshot(spot_24hr, hl_payload) -> dict:
         "spot_source": SPOT_SOURCE_LABEL,
         "futures_source": FUTURES_SOURCE_LABEL,
         "macro_onchain": macro_onchain,
+        "btc_etf_flow": macro_onchain.get("btc_etf_flow"),
+        "btc_futures_positioning": macro_onchain.get("btc_futures_positioning"),
         "major_pairs": major_pairs,
         "top_spot_movers": top_spot_movers,
         "top_futures_funding": top_futures_funding,
@@ -488,6 +492,8 @@ def main() -> None:
     sc = macro.get("stablecoins") or {}
     opt = macro.get("deribit_options") or {}
     poly = macro.get("polymarket_odds") or []
+    etf = snapshot.get("btc_etf_flow") or {}
+    pos = snapshot.get("btc_futures_positioning") or {}
     print(
         f"Summary: {len(snapshot['major_pairs'])} major pairs, "
         f"{len(snapshot['top_spot_movers'])} top spot movers, "
@@ -495,7 +501,9 @@ def main() -> None:
         f"F&G={fg.get('value')} ({fg.get('classification')}), "
         f"Stablecoin 7d={sc.get('stablecoin_7d_change_usd')}, "
         f"BTC DVOL={opt.get('btc_dvol')}, MaxPain={opt.get('btc_max_pain_usd')} ({opt.get('btc_max_pain_expiry')}), "
-        f"P/C OI={opt.get('btc_put_call_oi_ratio')}, Polymarket={len(poly)} events."
+        f"P/C OI={opt.get('btc_put_call_oi_ratio')}, Polymarket={len(poly)} events, "
+        f"US Spot ETF={etf.get('total_net_flow_m')}M ({etf.get('date')}), "
+        f"Top Trader L/S={pos.get('top_trader_pos_ls')} ({pos.get('date')})."
     )
 
 

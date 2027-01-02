@@ -215,6 +215,32 @@ def render_macro_strip(macro: dict[str, Any] | None) -> str:
     return f'<div class="macro-line num">{"".join(items)}</div>'
 
 
+def render_institutional_strip(
+    etf_flow: dict[str, Any] | None,
+    futures_pos: dict[str, Any] | None,
+) -> str:
+    """Render compact single-line US Spot ETF + Top Trader L/S strip for Daily Close BTC Anchor."""
+    items: list[str] = []
+    if isinstance(etf_flow, dict) and etf_flow.get("total_net_flow_m") is not None:
+        val = float(etf_flow["total_net_flow_m"])
+        sign = "+" if val > 0 else ("-" if val < 0 else "")
+        etf_tone = tone_class(val)
+        items.append(
+            f'<span>US Spot ETF: <strong class="{etf_tone}">'
+            f'{esc(f"{sign}${abs(val):.1f}M")}</strong></span>'
+        )
+    if isinstance(futures_pos, dict) and futures_pos.get("top_trader_pos_ls") is not None:
+        ls_val = float(futures_pos["top_trader_pos_ls"])
+        ls_tone = "up" if ls_val > 1.05 else ("down" if ls_val < 0.95 else "flat")
+        items.append(
+            f'<span>Top Trader L/S: <strong class="{ls_tone}">{ls_val:.2f}</strong></span>'
+        )
+    if not items:
+        return ""
+    sep = '<span class="inst-sep">·</span>'
+    return f'<div class="inst-line num">{sep.join(items)}</div>'
+
+
 BASE_CSS = """
 :root {
   --bg: #F7F7F5;
@@ -886,6 +912,37 @@ html, body {
   color: var(--down);
 }
 
+.inst-line {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-soft);
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.inst-line strong {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.inst-line strong.up {
+  color: var(--up);
+}
+
+.inst-line strong.down {
+  color: var(--down);
+}
+
+.inst-sep {
+  color: var(--border);
+  font-weight: 700;
+}
+
 .major-sym {
   font-size: 15px;
   font-weight: 700;
@@ -1157,6 +1214,13 @@ def build_daily_close_html(data: dict, featured_symbol: Optional[str] = None) ->
     if btc:
         btc_pct = float(btc.get("priceChangePercent") or 0.0)
         btc_tone = tone_class(btc_pct)
+        macro_data = data.get("macro_onchain") or {}
+        etf_flow = data.get("btc_etf_flow") or (
+            macro_data.get("btc_etf_flow") if isinstance(macro_data, dict) else None
+        )
+        futures_pos = data.get("btc_futures_positioning") or (
+            macro_data.get("btc_futures_positioning") if isinstance(macro_data, dict) else None
+        )
         btc_html = f"""
         <section class="card card-anchor">
           <div class="anchor-top">
@@ -1171,7 +1235,8 @@ def build_daily_close_html(data: dict, featured_symbol: Optional[str] = None) ->
             <span>24h Vol <strong>{esc(format_compact_usd(btc.get("quoteVolume")))}</strong></span>
             <span>Perp OI <strong>{esc(format_compact_usd(btc.get("openInterestUsd")))}</strong></span>
           </div>
-          {render_macro_strip(data.get("macro_onchain"))}
+          {render_macro_strip(macro_data)}
+          {render_institutional_strip(etf_flow, futures_pos)}
         </section>
         """
     else:

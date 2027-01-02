@@ -18,10 +18,14 @@ Sources:
 from __future__ import annotations
 
 import collections
+import csv
 import datetime
+from html.parser import HTMLParser
+import io
 import json
 import re
 import urllib.request
+import zipfile
 from typing import Any
 
 STABLECOINS_URL = "https://stablecoins.llama.fi/stablecoincharts/all"
@@ -50,6 +54,12 @@ BINANCE_CMS_URLS = (
     "?type=1&catalogId=48&pageNo=1&pageSize=12",
     "https://www.binance.com/bapi/composite/v1/public/cms/article/list/query"
     "?type=1&catalogId=93&pageNo=1&pageSize=12",
+)
+
+FARSIDE_BTC_ETF_URL = "https://farside.co.uk/btc/"
+BINANCE_S3_METRICS_URL_TEMPLATE = (
+    "https://data.binance.vision/data/futures/um/daily/metrics/BTCUSDT/"
+    "BTCUSDT-metrics-{date_str}.zip"
 )
 
 OPPORTUNITY_KEYWORDS = (
@@ -635,8 +645,235 @@ def fetch_binance_opportunities(max_items: int = 3) -> list[dict[str, Any]]:
     return [item for _, item in matches[:max_items]]
 
 
+FARSIDE_SUMMARY_LABELS = frozenset(
+    {"", "total", "average", "avg", "maximum", "max", "minimum", "min", "fee", "date"}
+)
+
+
+class _FarsideTableParser(HTMLParser):
+    """Lightweight stdlib HTML table extractor for Farside Investors ETF flow tables."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tables: list[list[list[str]]] = []
+        self._in_table = False
+        self._cur_table: list[list[str]] = []
+        self._cur_row: list[str] | None = None
+        self._cur_cell: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t == "table":
+            self._in_table = True
+            self._cur_table = []
+        elif self._in_table and t == "tr":
+            self._cur_row = []
+        elif self._cur_row is not None and t in ("td", "th"):
+            self._cur_cell = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "table" and self._in_table:
+            if self._cur_table:
+                self.tables.append(self._cur_table)
+            self._in_table = False
+            self._cur_table = []
+            self._cur_row = None
+            self._cur_cell = None
+        elif t == "tr" and self._cur_row is not None:
+            if self._cur_row:
+                self._cur_table.append(self._cur_row)
+            self._cur_row = None
+            self._cur_cell = None
+        elif t in ("td", "th") and self._cur_cell is not None:
+            cell_txt = "".join(self._cur_cell).replace("\xa0", " ").strip()
+            cell_txt = re.sub(r"\s+", " ", cell_txt)
+            self._cur_row.append(cell_txt)
+            self._cur_cell = None
+
+    def handle_data(self, data: str) -> None:
+        if self._cur_cell is not None:
+            self._cur_cell.append(data)
+
+
+def _parse_farside_number(raw: Any) -> float | None:
+    """Parse Farside USD-millions cell: '53.2' -> 53.2, '(8.7)' -> -8.7, '-' -> None."""
+    if raw is None:
+        return None
+    s = str(raw).replace("\xa0", " ").strip().replace(",", "")
+    if not s or s.lower() in ("-", "–", "—", "n/a", "na"):
+        return None
+    neg = False
+    if s.startswith("(") and s.endswith(")"):
+        neg = True
+        s = s[1:-1].strip()
+    try:
+        val = float(s)
+    except ValueError:
+        return None
+    return -abs(val) if neg else val
+
+
+def parse_farside_btc_etf_html(html_text: str) -> dict[str, Any] | None:
+    """Parse latest complete US Spot BTC ETF daily net-flow row from Farside Investors HTML."""
+    if not html_text or not isinstance(html_text, str):
+        return None
+    try:
+        parser = _FarsideTableParser()
+        parser.feed(html_text)
+        parser.close()
+    except Exception:
+        return None
+
+    etf_table: list[list[str]] | None = None
+    for tbl in parser.tables:
+        header_probe = " ".join(" ".join(r) for r in tbl[:5]).upper()
+        if "IBIT" in header_probe and "FBTC" in header_probe:
+            etf_table = tbl
+            break
+    if not etf_table:
+        return None
+
+    ibit_idx: int | None = None
+    fbtc_idx: int | None = None
+    total_idx: int | None = None
+
+    for row in etf_table[:5]:
+        for idx, cell in enumerate(row):
+            upper = cell.strip().upper()
+            if upper == "IBIT" and ibit_idx is None:
+                ibit_idx = idx
+            elif upper == "FBTC" and fbtc_idx is None:
+                fbtc_idx = idx
+            elif upper == "TOTAL" and total_idx is None:
+                total_idx = idx
+
+    for row in reversed(etf_table):
+        if not row or len(row) < 2:
+            continue
+        date_cell = row[0].strip()
+        if date_cell.lower() in FARSIDE_SUMMARY_LABELS:
+            continue
+        # Must look like a date (contains at least one digit, e.g., '30 Dec 2026' or '2026-12-30')
+        if not any(ch.isdigit() for ch in date_cell):
+            continue
+
+        t_idx = total_idx if (total_idx is not None and total_idx < len(row)) else (len(row) - 1)
+        total_val = _parse_farside_number(row[t_idx])
+        if total_val is None:
+            continue
+
+        ibit_val = (
+            _parse_farside_number(row[ibit_idx])
+            if ibit_idx is not None and ibit_idx < len(row)
+            else None
+        )
+        fbtc_val = (
+            _parse_farside_number(row[fbtc_idx])
+            if fbtc_idx is not None and fbtc_idx < len(row)
+            else None
+        )
+        return {
+            "date": date_cell,
+            "total_net_flow_m": round(total_val, 2),
+            "ibit_m": round(ibit_val, 2) if ibit_val is not None else None,
+            "fbtc_m": round(fbtc_val, 2) if fbtc_val is not None else None,
+            "source": "Farside Investors",
+        }
+    return None
+
+
+def fetch_farside_btc_etf_flow(
+    timeout: int = 8,
+    urlopen_fn=urllib.request.urlopen,
+) -> dict[str, Any] | None:
+    """Fetch latest US Spot Bitcoin ETF daily net flow from farside.co.uk/btc/ ($0, fault-isolated)."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    req = urllib.request.Request(FARSIDE_BTC_ETF_URL, headers=headers, method="GET")
+    try:
+        with urlopen_fn(req, timeout=min(int(timeout), 8)) as resp:
+            if getattr(resp, "status", resp.getcode()) != 200:
+                return None
+            body = resp.read().decode("utf-8", errors="replace")
+        return parse_farside_btc_etf_html(body)
+    except Exception:
+        return None
+
+
+def parse_binance_metrics_zip(zip_bytes: bytes, date_str: str) -> dict[str, Any] | None:
+    """Decompress Binance S3 daily BTCUSDT futures metrics zip in memory and parse latest snapshot."""
+    if not zip_bytes:
+        return None
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            csv_names = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+            if not csv_names:
+                return None
+            with zf.open(csv_names[0]) as fh:
+                rows = [
+                    r
+                    for r in csv.DictReader(io.TextIOWrapper(fh, encoding="utf-8", errors="replace"))
+                    if isinstance(r, dict) and r.get("create_time")
+                ]
+    except Exception:
+        return None
+
+    if not rows:
+        return None
+
+    # Binance S3 CSVs may place 00:00:00 at the end; pick strictly max(create_time) (23:55 UTC)
+    latest = max(rows, key=lambda r: str(r.get("create_time") or ""))
+    pos_ls = _to_float(latest.get("sum_toptrader_long_short_ratio"))
+    acc_ls = _to_float(latest.get("count_toptrader_long_short_ratio"))
+    global_ls = _to_float(latest.get("count_long_short_ratio"))
+    if pos_ls is None and acc_ls is None and global_ls is None:
+        return None
+
+    return {
+        "date": date_str,
+        "top_trader_pos_ls": round(pos_ls, 4) if pos_ls is not None else None,
+        "top_trader_acc_ls": round(acc_ls, 4) if acc_ls is not None else None,
+        "global_acc_ls": round(global_ls, 4) if global_ls is not None else None,
+        "source": "Binance Futures Metrics",
+    }
+
+
+def fetch_binance_btc_top_trader_metrics(
+    timeout: int = 8,
+    now_utc: datetime.datetime | None = None,
+    urlopen_fn=urllib.request.urlopen,
+) -> dict[str, Any] | None:
+    """Fetch T-1 (fallback T-2 on 404) BTCUSDT Top Trader L/S metrics from Binance Vision S3."""
+    now = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    headers = {"User-Agent": USER_AGENT}
+    eff_timeout = min(int(timeout), 8)
+
+    for delta_days in (1, 2):
+        date_str = (now - datetime.timedelta(days=delta_days)).strftime("%Y-%m-%d")
+        url = BINANCE_S3_METRICS_URL_TEMPLATE.format(date_str=date_str)
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urlopen_fn(req, timeout=eff_timeout) as resp:
+                if getattr(resp, "status", resp.getcode()) != 200:
+                    continue
+                zbytes = resp.read()
+            parsed = parse_binance_metrics_zip(zbytes, date_str)
+            if parsed is not None:
+                return parsed
+        except Exception:
+            continue
+    return None
+
+
 def fetch_macro_onchain() -> dict[str, Any]:
-    """Fetch all free public macro, on-chain, options & prediction-market indicators safely."""
+    """Fetch all free public macro, on-chain, options, prediction & institutional signals safely."""
     now_dt = datetime.datetime.now(datetime.timezone.utc)
     now_utc = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     stablecoins = fetch_stablecoin_metrics()
@@ -644,6 +881,10 @@ def fetch_macro_onchain() -> dict[str, Any]:
     fear_greed = fetch_fear_greed()
     deribit_options = fetch_deribit_options(now_utc=now_dt)
     polymarket_odds = fetch_polymarket_odds(max_items=3)
+    btc_etf_flow = fetch_farside_btc_etf_flow(timeout=HTTP_TIMEOUT_SECONDS)
+    btc_futures_positioning = fetch_binance_btc_top_trader_metrics(
+        timeout=HTTP_TIMEOUT_SECONDS, now_utc=now_dt
+    )
 
     return {
         "fetched_at_utc": now_utc,
@@ -652,6 +893,8 @@ def fetch_macro_onchain() -> dict[str, Any]:
         "dex_volume": dex_volume,
         "deribit_options": deribit_options,
         "polymarket_odds": polymarket_odds,
+        "btc_etf_flow": btc_etf_flow,
+        "btc_futures_positioning": btc_futures_positioning,
     }
 
 

@@ -755,7 +755,13 @@ def collect_market_briefing() -> dict[str, Any]:
     try:
         macro_onchain = fetch_macro_onchain()
     except Exception:
-        macro_onchain = {"fear_greed": None, "stablecoins": None, "dex_volume": None}
+        macro_onchain = {
+            "fear_greed": None,
+            "stablecoins": None,
+            "dex_volume": None,
+            "btc_etf_flow": None,
+            "btc_futures_positioning": None,
+        }
 
     try:
         opportunities = fetch_binance_opportunities(max_items=3)
@@ -1240,6 +1246,57 @@ def validate_telegram_html(chunk: str, max_chars: int = 4000) -> None:
         raise ValueError("Invalid Telegram HTML: " + "; ".join(parser.errors))
 
 
+def _format_etf_millions(value: float | None) -> str:
+    if value is None:
+        return "N/A"
+    v = float(value)
+    sign = "+" if v > 0 else ("-" if v < 0 else "")
+    return f"{sign}${abs(v):.1f}M"
+
+
+def _build_institutional_block(macro: dict[str, Any] | None) -> str:
+    """Build a concise 2-3 line Telegram HTML block for US Spot BTC ETF & Binance Top Trader L/S."""
+    if not isinstance(macro, dict):
+        return ""
+    etf = macro.get("btc_etf_flow")
+    pos = macro.get("btc_futures_positioning")
+    lines: list[str] = []
+
+    if isinstance(etf, dict) and etf.get("total_net_flow_m") is not None:
+        etf_date = f" ({etf['date']})" if etf.get("date") else ""
+        total_txt = _format_etf_millions(etf.get("total_net_flow_m"))
+        detail_bits: list[str] = []
+        if etf.get("ibit_m") is not None:
+            detail_bits.append(f"IBIT {_format_etf_millions(etf.get('ibit_m'))}")
+        if etf.get("fbtc_m") is not None:
+            detail_bits.append(f"FBTC {_format_etf_millions(etf.get('fbtc_m'))}")
+        detail_str = f" ({' · '.join(detail_bits)})" if detail_bits else ""
+        lines.append(
+            "• " + h(f"US Spot ETF{etf_date}: Total {total_txt}{detail_str} — Farside")
+        )
+
+    if isinstance(pos, dict) and (
+        pos.get("top_trader_pos_ls") is not None
+        or pos.get("top_trader_acc_ls") is not None
+        or pos.get("global_acc_ls") is not None
+    ):
+        pos_date = f" ({pos['date']})" if pos.get("date") else ""
+        pos_bits: list[str] = []
+        if pos.get("top_trader_pos_ls") is not None:
+            pos_bits.append(f"Pos {float(pos['top_trader_pos_ls']):.2f}")
+        if pos.get("top_trader_acc_ls") is not None:
+            pos_bits.append(f"Acc {float(pos['top_trader_acc_ls']):.2f}")
+        if pos.get("global_acc_ls") is not None:
+            pos_bits.append(f"Global {float(pos['global_acc_ls']):.2f}")
+        lines.append(
+            "• " + h(f"Top Trader L/S{pos_date}: {' · '.join(pos_bits)} (Binance Futures)")
+        )
+
+    if not lines:
+        return ""
+    return "\n".join([f"🏛️ <b>{h('DÒNG TIỀN TỔ CHỨC & CÁ VOI ($BTC)')}</b>", *lines])
+
+
 def assemble_copilot_message(brief: dict[str, Any]) -> str:
     """Assemble the complete 3-part Daily Manual Copilot v3.2 briefing in Telegram HTML."""
     btc = brief["btc"]
@@ -1291,14 +1348,19 @@ def assemble_copilot_message(brief: dict[str, Any]) -> str:
     if opt_pred_header:
         header_lines.append("🎯 " + h("Options & Prediction Markets: " + opt_pred_header))
 
-    blocks: list[str] = [
-        "\n".join(header_lines),
+    blocks: list[str] = ["\n".join(header_lines)]
+
+    institutional_block = _build_institutional_block(macro)
+    if institutional_block:
+        blocks.append(institutional_block)
+
+    blocks.append(
         (
             "━━━━━━━━━━━━━━━━━━━━\n"
             "<b>1️⃣ COMMENT HUNTER (Top 3 Coin Nóng — Chạm để Copy)</b>\n"
             "━━━━━━━━━━━━━━━━━━━━"
-        ),
-    ]
+        )
+    )
 
     for idx, coin in enumerate(top3, start=1):
         sym = coin["base"]
