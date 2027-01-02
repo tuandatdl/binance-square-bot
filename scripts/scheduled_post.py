@@ -41,7 +41,7 @@ if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
 from fetch_market_data import USER_AGENT  # noqa: E402
-from square_publish import publish_post  # noqa: E402
+from square_publish import check_circuit_breaker, publish_post  # noqa: E402
 
 VN_TZ = datetime.timezone(datetime.timedelta(hours=7))
 
@@ -1219,17 +1219,78 @@ def execute_scheduled_publish(
     now_utc: datetime.datetime,
     publish_fn: Callable[..., dict[str, Any]] = publish_post,
     telegram_fn: Callable[[str], bool] | None = send_telegram_alert,
+    breaker_path: str | None = None,
 ) -> dict[str, Any]:
-    """Publish once via square_publish (0 retries on 504, clean stop on 20002/20022),
+    """Publish once via square_publish (circuit-breaker guarded, 0 retries on 504, clean stop on 20002/20022),
     archive .md + .png to queue/published/, update schedule_state.json, and alert Telegram."""
+    cb = check_circuit_breaker(breaker_path=breaker_path, now_utc=now_utc)
+    if not cb["allowed"]:
+        print(
+            f"[CIRCUIT BREAKER] Skipping {slot} publish until {cb['paused_until_utc']}: "
+            f"{cb['reason']}. Exiting cleanly without calling API."
+        )
+        return {
+            "status": "circuit_breaker_open",
+            "published": False,
+            "error_code": "CIRCUIT_BREAKER_OPEN",
+            "post_id": None,
+            "post_url": None,
+            "retryable": False,
+            "alert_required": False,
+            "paused_until_utc": cb["paused_until_utc"],
+            "reason": cb["reason"],
+        }
+
     result = publish_fn(post_text, image_path=chart_png_path)
     status = result.get("status")
+
+    if result.get("alert_required") and telegram_fn is not None:
+        paused_until = result.get("paused_until_utc")
+        pause_note = f" until {paused_until}" if paused_until else " for 24h"
+        urgent_msg = (
+            f"🚨 URGENT: Binance Square Account Restricted ({SLOT_CONFIG[slot]['label']})\n"
+            f"Error Code: {result.get('error_code')}\n"
+            f"Action: Circuit breaker paused publishing{pause_note}.\n"
+            f"Please check Binance Square account status before resuming."
+        )
+        telegram_fn(urgent_msg)
+
+    if status == "circuit_breaker_open":
+        print(
+            f"[CIRCUIT BREAKER] Skipped {slot} publish until {result.get('paused_until_utc')}: "
+            f"{result.get('reason') or result.get('raw_output', '')}"
+        )
+        return result
 
     if status == "sensitive_word_blocked":
         err_code = result.get("error_code")
         print(
             f"[BLOCKED] Binance Square rejected {slot} draft due to sensitive-word policy "
             f"(code {err_code}). Stopping cleanly without retry.",
+            file=sys.stderr,
+        )
+        return result
+
+    if status == "validation_blocked":
+        print(
+            f"[BLOCKED] Pre-publish shield blocked {slot} draft ({result.get('error_code')}): "
+            f"{result.get('raw_output', '')}",
+            file=sys.stderr,
+        )
+        return result
+
+    if status == "account_restricted":
+        print(
+            f"[CIRCUIT BREAKER] Account restricted on {slot} (code {result.get('error_code')}) — "
+            f"paused 24h until {result.get('paused_until_utc')}. Stopping cleanly.",
+            file=sys.stderr,
+        )
+        return result
+
+    if status == "daily_quota_exceeded":
+        print(
+            f"[CIRCUIT BREAKER] Daily quota exceeded on {slot} (code {result.get('error_code')}) — "
+            f"paused until {result.get('paused_until_utc')}. Stopping cleanly.",
             file=sys.stderr,
         )
         return result
@@ -1405,6 +1466,7 @@ def run_scheduled_post(
     telegram_fn: Callable[[str], bool] | None = send_telegram_alert,
     binance_spot_bases: set[str] | None = None,
     render_chart_fn: Callable[..., str] | None = None,
+    breaker_path: str | None = None,
 ) -> dict[str, Any]:
     """Orchestrate a complete fixed-slot run (safe duplicate check -> copy -> chart sync -> compliance -> publish)."""
     now = now_utc or utc_now()
@@ -1430,6 +1492,23 @@ def run_scheduled_post(
         print(
             f"[DRY-RUN NOTE] Slot '{slot}' for {date_vn} already exists ({existing}); continuing preview."
         )
+
+    # 1b. Circuit breaker pre-check before live work/publish
+    if not dry_run:
+        cb = check_circuit_breaker(breaker_path=breaker_path, now_utc=now)
+        if not cb["allowed"]:
+            print(
+                f"[CIRCUIT BREAKER] Skipping slot '{slot}' until {cb['paused_until_utc']}: "
+                f"{cb['reason']}. Exiting cleanly."
+            )
+            return {
+                "action": "circuit_breaker_open",
+                "slot": slot,
+                "status": "circuit_breaker_open",
+                "published": False,
+                "paused_until_utc": cb["paused_until_utc"],
+                "reason": cb["reason"],
+            }
 
     # 2. Load market data & verify chart exists
     if not os.path.isfile(data_file):
@@ -1563,6 +1642,7 @@ def run_scheduled_post(
             now_utc=now,
             publish_fn=publish_fn,
             telegram_fn=telegram_fn,
+            breaker_path=breaker_path,
         )
         return {
             "action": pub_res.get("status", "published"),
@@ -1596,7 +1676,17 @@ def main() -> None:
     result = run_scheduled_post(slot_arg=args.slot, dry_run=args.dry_run)
     action = result.get("action")
 
-    if action in ("dry_run_passed", "published", "published_without_id", "skipped_duplicate_slot", "sensitive_word_blocked"):
+    if action in (
+        "dry_run_passed",
+        "published",
+        "published_without_id",
+        "skipped_duplicate_slot",
+        "sensitive_word_blocked",
+        "circuit_breaker_open",
+        "account_restricted",
+        "daily_quota_exceeded",
+        "validation_blocked",
+    ):
         sys.exit(0)
     if action in ("audit_failed", "compliance_failed"):
         sys.exit(1 if args.dry_run else 0)

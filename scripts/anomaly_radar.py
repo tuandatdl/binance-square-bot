@@ -75,7 +75,7 @@ from orderflow_engine import (  # noqa: E402
     fetch_spot_orderflow,
     load_market_history,
 )
-from square_publish import publish_post  # noqa: E402
+from square_publish import check_circuit_breaker, publish_post  # noqa: E402
 
 SPOT_KLINES_URL = "https://data-api.binance.vision/api/v3/klines"
 
@@ -1478,17 +1478,78 @@ def execute_anomaly_publish(
     now: datetime.datetime,
     publish_fn=publish_post,
     telegram_fn=None,
+    breaker_path: str | None = None,
 ) -> dict[str, Any]:
-    """Publish once (zero retries), handle HTTP 504 as published_without_id,
-    stop cleanly on sensitive-word 20002/20022, archive, and update state."""
+    """Publish once (circuit-breaker guarded, zero retries), handle HTTP 504 as published_without_id,
+    stop cleanly on sensitive-word 20002/20022 or paused breaker, archive, and update state."""
+    cb = check_circuit_breaker(breaker_path=breaker_path, now_utc=now)
+    if not cb["allowed"]:
+        print(
+            f"[CIRCUIT BREAKER] Skipping anomaly publish for ${lead['base']} until "
+            f"{cb['paused_until_utc']}: {cb['reason']}. Exiting cleanly without calling API."
+        )
+        return {
+            "status": "circuit_breaker_open",
+            "published": False,
+            "error_code": "CIRCUIT_BREAKER_OPEN",
+            "post_id": None,
+            "post_url": None,
+            "retryable": False,
+            "alert_required": False,
+            "paused_until_utc": cb["paused_until_utc"],
+            "reason": cb["reason"],
+        }
+
     result = publish_to_square(post_text, chart_png_path, publish_fn=publish_fn)
     status = result.get("status")
+
+    if result.get("alert_required") and telegram_fn is not None:
+        paused_until = result.get("paused_until_utc")
+        pause_note = f" until {paused_until}" if paused_until else " for 24h"
+        urgent_msg = (
+            f"🚨 URGENT: Binance Square Account Restricted (Anomaly Radar ${lead['base']})\n"
+            f"Error Code: {result.get('error_code')}\n"
+            f"Action: Circuit breaker paused publishing{pause_note}.\n"
+            f"Please check Binance Square account status before resuming."
+        )
+        telegram_fn(urgent_msg)
+
+    if status == "circuit_breaker_open":
+        print(
+            f"[CIRCUIT BREAKER] Skipped anomaly publish for ${lead['base']} until "
+            f"{result.get('paused_until_utc')}: {result.get('reason') or result.get('raw_output', '')}"
+        )
+        return result
 
     if status == "sensitive_word_blocked":
         err_code = result.get("error_code")
         print(
             f"[BLOCKED] Binance Square rejected ${lead['base']} draft due to sensitive-word policy "
             f"(code {err_code}). Stopping cleanly without retry.",
+            file=sys.stderr,
+        )
+        return result
+
+    if status == "validation_blocked":
+        print(
+            f"[BLOCKED] Pre-publish shield blocked ${lead['base']} draft ({result.get('error_code')}): "
+            f"{result.get('raw_output', '')}",
+            file=sys.stderr,
+        )
+        return result
+
+    if status == "account_restricted":
+        print(
+            f"[CIRCUIT BREAKER] Account restricted on ${lead['base']} (code {result.get('error_code')}) — "
+            f"paused 24h until {result.get('paused_until_utc')}. Stopping cleanly.",
+            file=sys.stderr,
+        )
+        return result
+
+    if status == "daily_quota_exceeded":
+        print(
+            f"[CIRCUIT BREAKER] Daily quota exceeded on ${lead['base']} (code {result.get('error_code')}) — "
+            f"paused until {result.get('paused_until_utc')}. Stopping cleanly.",
             file=sys.stderr,
         )
         return result
@@ -1662,6 +1723,16 @@ def main() -> None:
 
     now = utc_now()
     today_utc = now.strftime("%Y-%m-%d")
+
+    if not args.dry_run:
+        cb = check_circuit_breaker(now_utc=now)
+        if not cb["allowed"]:
+            print(
+                f"[CIRCUIT BREAKER] Skipping Anomaly Radar until {cb['paused_until_utc']}: "
+                f"{cb['reason']}. Exiting cleanly."
+            )
+            sys.exit(0)
+
     state_path = os.path.join(REPO_ROOT, "data", "anomaly_state.json")
     state = load_state(state_path, today_utc)
     pub_ctx = scan_published_context(now)
