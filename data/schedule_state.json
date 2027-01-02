@@ -1,11 +1,6 @@
 {
-  "updated_at_utc": "2027-01-02T00:32:23Z",
+  "updated_at_utc": "2027-01-02T06:53:43Z",
   "template_history": [
-    {
-      "id": "dc_5",
-      "slot": "daily_close",
-      "used_at_utc": "2026-12-30T01:44:58Z"
-    },
     {
       "id": "fp_3",
       "slot": "futures_pulse",
@@ -50,6 +45,11 @@
       "id": "dc_3",
       "slot": "daily_close",
       "used_at_utc": "2027-01-02T00:32:23Z"
+    },
+    {
+      "id": "fp_1",
+      "slot": "futures_pulse",
+      "used_at_utc": "2027-01-02T06:53:43Z"
     }
   ],
   "lead_history": [
@@ -82,6 +82,11 @@
       "coin": "BICO",
       "slot": "daily_close",
       "used_at_utc": "2027-01-02T00:32:23Z"
+    },
+    {
+      "coin": "AVNT",
+      "slot": "futures_pulse",
+      "used_at_utc": "2027-01-02T06:53:43Z"
     }
   ],
   "history": [
@@ -254,6 +259,23 @@
       "post_id": "405335011859412",
       "post_url": "https://app.binance.com/uni-qr/cpos/405335011859412?r=EX4D3A92&l=vi",
       "archive_file": "queue/published/2027-01-02_0730_daily_close.md"
+    },
+    {
+      "published_at_utc": "2027-01-02T06:53:43Z",
+      "date_vn": "2027-01-02",
+      "slot": "futures_pulse",
+      "time_code": "1430",
+      "template_id": "fp_1",
+      "cashtags": [
+        "$BTC",
+        "$AVNT",
+        "$TURBO"
+      ],
+      "lead_altcoin": "AVNT",
+      "publish_status": "published",
+      "post_id": "405428729392980",
+      "post_url": "https://app.binance.com/uni-qr/cpos/405428729392980?r=EX4D3A92&l=vi",
+      "archive_file": "queue/published/2027-01-02_1430_futures_pulse.md"
     }
   ]
 }
