@@ -1,16 +1,6 @@
 {
-  "updated_at_utc": "2027-01-02T06:53:43Z",
+  "updated_at_utc": "2027-01-02T13:32:36Z",
   "template_history": [
-    {
-      "id": "fp_3",
-      "slot": "futures_pulse",
-      "used_at_utc": "2026-12-30T07:32:27Z"
-    },
-    {
-      "id": "us_6",
-      "slot": "us_watchlist",
-      "used_at_utc": "2026-12-30T13:32:02Z"
-    },
     {
       "id": "dc_3",
       "slot": "daily_close",
@@ -50,19 +40,14 @@
       "id": "fp_1",
       "slot": "futures_pulse",
       "used_at_utc": "2027-01-02T06:53:43Z"
+    },
+    {
+      "id": "us_6",
+      "slot": "us_watchlist",
+      "used_at_utc": "2027-01-02T13:32:36Z"
     }
   ],
   "lead_history": [
-    {
-      "coin": "PROVE",
-      "slot": "futures_pulse",
-      "used_at_utc": "2026-12-31T06:59:44Z"
-    },
-    {
-      "coin": "STRK",
-      "slot": "us_watchlist",
-      "used_at_utc": "2026-12-31T13:31:55Z"
-    },
     {
       "coin": "BANANA",
       "slot": "daily_close",
@@ -87,6 +72,11 @@
       "coin": "AVNT",
       "slot": "futures_pulse",
       "used_at_utc": "2027-01-02T06:53:43Z"
+    },
+    {
+      "coin": "ZEC",
+      "slot": "us_watchlist",
+      "used_at_utc": "2027-01-02T13:32:36Z"
     }
   ],
   "history": [
@@ -276,6 +266,23 @@
       "post_id": "405428729392980",
       "post_url": "https://app.binance.com/uni-qr/cpos/405428729392980?r=EX4D3A92&l=vi",
       "archive_file": "queue/published/2027-01-02_1430_futures_pulse.md"
+    },
+    {
+      "published_at_utc": "2027-01-02T13:32:36Z",
+      "date_vn": "2027-01-02",
+      "slot": "us_watchlist",
+      "time_code": "2030",
+      "template_id": "us_6",
+      "cashtags": [
+        "$BTC",
+        "$ZEC",
+        "$NEAR"
+      ],
+      "lead_altcoin": "ZEC",
+      "publish_status": "published",
+      "post_id": "405526758824686",
+      "post_url": "https://app.binance.com/uni-qr/cpos/405526758824686?r=EX4D3A92&l=vi",
+      "archive_file": "queue/published/2027-01-02_2030_us_watchlist.md"
     }
   ]
 }
